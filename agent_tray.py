@@ -55,7 +55,7 @@ def _ts(s):
 
 class Transcript:
     """A session .jsonl parsed incrementally: each update() reads only bytes appended since the last one."""
-    __slots__ = ('path', 'offset', 'tok', 'day', 'model', 'models', 'ctx', 'window', 'cwd',
+    __slots__ = ('path', 'offset', 'tok', 'day', 'model', 'models', 'ctx', 'window', 'cwd', 'cwd_last',
                  'first_ts', 'last_ts', 'active', 'title', 'ai_title', 'cost', 'api_ms',
                  '_mid', '_pu', '_pday')
 
@@ -65,6 +65,7 @@ class Transcript:
         self.tok = [0, 0, 0, 0]      # input, output, cache read, cache write
         self.day = {}                # (y, m, d) -> [input+output+cache write, cache read]
         self.model = self.cwd = self.title = self.ai_title = self.cost = self.api_ms = None
+        self.cwd_last = None         # folder of the latest message: moves with /add-dir and cd, unlike cwd
         self.models = {}             # insertion-ordered set
         self.ctx = 0
         self.window = CTX_STD
@@ -109,6 +110,8 @@ class Transcript:
                 self.last_ts = max(ts, self.last_ts or 0)
             if self.cwd is None:
                 self.cwd = d.get('cwd')
+            if not d.get('isSidechain'):
+                self.cwd_last = d.get('cwd') or self.cwd_last
             if t == 'assistant':
                 self._assistant(d, ts)
         elif t == 'attachment':
@@ -517,6 +520,7 @@ class Monitor:
             'name': name,
             'title': title if title != name else None,
             'cwd': s.get('cwd') or (t and t.cwd) or '',
+            'work_cwd': t and t.cwd_last,    # where Claude works now; cwd stays the start folder (--resume needs it)
             'pid': s.get('pid'),
             'proc_start': s.get('procStart') and str(s['procStart']),
             'status': status,
@@ -971,6 +975,91 @@ def _children(pid):
         return []
 
 
+# ---------------------------------------------------------------- git: the window's Changes panel (read-only)
+
+GIT = shutil.which('git')
+# Same output whatever the user's git config: no colour, external diff tools, fsmonitor hooks or pathspec magic.
+GIT_ENV = {'GIT_OPTIONAL_LOCKS': '0', 'GIT_TERMINAL_PROMPT': '0', 'LC_ALL': 'C', 'GIT_LITERAL_PATHSPECS': '1'}
+GIT_CFG = ['-c', 'core.fsmonitor=false', '-c', 'color.ui=never', '-c', 'diff.external=']
+DIFF = ['diff', '--no-color', '--no-ext-diff', '--no-textconv', '-M']   # no repo-configured textconv programs
+CHANGES_MAX = 500       # files listed in the panel
+DIFF_MAX_LINES = 4000   # bigger diffs show their size instead
+
+
+def _change_code(xy, sub=b'N'):
+    # One letter per file: the worktree side (Y) unless unchanged, else the index side (X).
+    if xy[:1] == b'A':                       # new against HEAD, even if edited again since staging
+        return 'A'
+    c = chr(xy[1]) if xy[1:2] != b'.' else chr(xy[0])
+    return 'M' if sub[:1] == b'S' or c == 'T' else 'A' if c == 'C' else c
+
+
+def parse_status_v2(data):
+    """`git status --porcelain=v2 -z --branch` -> (branch info, [(code, path, orig_path)]); paths are bytes."""
+    info = {'oid': None, 'head': None, 'upstream': None, 'ahead': 0, 'behind': 0}
+    entries, fields, i = [], data.split(b'\0'), 0
+    while i < len(fields):
+        f = fields[i]
+        i += 1
+        if f.startswith(b'# '):
+            key, _, val = f[2:].partition(b' ')
+            if key == b'branch.ab':
+                a, b = val.split()
+                info['ahead'], info['behind'] = int(a), -int(b)
+            elif key in (b'branch.oid', b'branch.head', b'branch.upstream'):
+                info[key.decode()[7:]] = val.decode('utf-8', 'replace')
+        elif f[:2] == b'1 ':
+            p = f.split(b' ', 8)
+            entries.append((_change_code(p[1], p[2]), p[8], None))
+        elif f[:2] == b'2 ':
+            p = f.split(b' ', 9)
+            entries.append(('R' if p[1][:1] == b'R' or p[1][1:2] == b'R' else 'A', p[9], fields[i]))
+            i += 1                           # a rename is followed by its original path
+        elif f[:2] == b'u ':
+            entries.append(('U', f.split(b' ', 10)[10], None))
+        elif f[:2] == b'? ':
+            entries.append(('?', f[2:], None))
+        # '!' (ignored) and anything newer: skipped
+    return info, entries
+
+
+def parse_numstat_z(data):
+    """`git diff --numstat -z` -> {path: (added, deleted)}, None for binary files; paths are bytes."""
+    out, fields, i = {}, data.split(b'\0'), 0
+    while i < len(fields):
+        f = fields[i]
+        i += 1
+        if not f:
+            continue
+        a, d, path = f.split(b'\t', 2)
+        if not path:                         # rename: "a\td\t" NUL old NUL new
+            path, i = fields[i + 1], i + 2
+        out[path] = None if a == b'-' else (int(a), int(d))
+    return out
+
+
+def merge_changes(entries, numstat):
+    """Rows for the panel, in path order: dicts with code, path, orig, add, dele, binary."""
+    rows = []
+    for code, path, orig in sorted(entries, key=lambda e: e[1]):
+        n = numstat.get(path, False)
+        rows.append({'code': code, 'path': path, 'orig': orig, 'binary': n is None,
+                     'add': n[0] if n else None, 'dele': n[1] if n else None})
+    return rows
+
+
+def diff_line_kind(line):
+    if line.startswith(('diff ', 'index ', '--- ', '+++ ', 'new file', 'deleted file', 'similarity', 'rename ',
+                        'old mode', 'new mode', 'Binary files')):
+        return 'meta'
+    return {'@': 'hunk', '+': 'add', '-': 'del'}.get(line[:1], 'ctx')
+
+
+def show_path(b):
+    """A path from git (bytes) as safe label text: invalid UTF-8 and control characters replaced."""
+    return ''.join(c if c.isprintable() else '�' for c in b.decode('utf-8', 'replace'))
+
+
 # ---------------------------------------------------------------- Claude Code hooks (exact status)
 
 CLAUDE_SETTINGS = os.path.join(CLAUDE_DIR, 'settings.json')
@@ -1089,7 +1178,7 @@ gi.require_version('Gdk', '3.0')
 gi.require_version('Pango', '1.0')
 gi.require_version('GdkPixbuf', '2.0')
 gi.require_version('AyatanaAppIndicator3', '0.1')
-from gi.repository import AyatanaAppIndicator3 as AI, Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango  # noqa: E402
+from gi.repository import AyatanaAppIndicator3 as AI, Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, Pango  # noqa: E402
 try:
     gi.require_version('Vte', '2.91')
     from gi.repository import Vte  # noqa: E402
@@ -1507,6 +1596,13 @@ button.tab.shown { color: #F2F2F2; }
 button.tab.focused { color: #FFFFFF; font-weight: 700; box-shadow: inset 0 -2px #E0784F; }
 .tabbox:hover { background-color: #161616; }
 .panehead { background-color: #0F0F0F; border-bottom: 1px solid #1C1C1C; }
+.changes { border-left: 1px solid #1C1C1C; }
+.changes list row { border-radius: 8px; padding: 4px 6px; }
+.changes textview, .changes textview text { background-color: #0B0B0B; font-size: 9.5pt; }
+.chg { font-family: monospace; font-weight: 700; }
+.chg-M { color: #F5A524; } .chg-A { color: #4ADE80; } .chg-D { color: #F87171; }
+.chg-R { color: #60A5FA; } .chg-U { color: #F87171; } .chg-Q { color: #A3A3A3; }
+.chg-name { color: #E6E6E6; font-weight: 600; }
 .panehead button.tab { padding: 2px 8px; }
 window.dash paned > separator { background-color: #1C1C1C; }
 button.primary.compact { padding: 2px 12px; }
@@ -1851,6 +1947,333 @@ class Card(Gtk.Box):
             copy_resume(self.row)
 
 
+def git_root(path):
+    """The folder holding .git at or above path (a file in worktrees and submodules), else None. No git run."""
+    path = os.path.realpath(path) if path else ''     # physical path, as git sees it
+    while path:
+        if os.path.exists(os.path.join(path, '.git')):
+            return path
+        parent = os.path.dirname(path)
+        path = parent if parent != path else ''
+    return None
+
+
+def changes_target(work, start):
+    """Folder for the Changes panel: the repo Claude works in now, else the start folder's repo, else start."""
+    for folder in (work, start):
+        root = folder and git_root(folder)
+        if root:
+            return root
+    return start
+
+
+class ChangesPanel(Gtk.Box):
+    """Right-hand panel: files changed in the focused session's git repo, and one file's diff. Read-only."""
+
+    def __init__(self):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin=10)
+        _cls(self, 'changes')
+        self.cwd = None                  # folder of the session being followed
+        self.top = None                  # its repo's top folder (every git call runs there)
+        self._tops = {}                  # cwd -> its repo's top folder
+        self.gen = 0                     # bumped by each new target, so old results are dropped
+        self.cancel = Gio.Cancellable()
+        self.running = self.dirty = False
+        self.again = False               # a trigger came while running: refresh once more when it ends
+        self.stalled = False             # git timed out here: no automatic refreshes until ↻ or another session
+        self.last = 0.0                  # when the last refresh started
+        self.status = None               # the followed session's status, to spot a finished turn
+        self.info = {}
+        self.rows, self._sig, self._paths = [], None, []
+        self.open = None                 # row shown in the diff view
+        self._diff = None
+        self.title = _lbl('name', ellipsize=Pango.EllipsizeMode.END, hexpand=True)
+        head = _box(self.title, _icon_btn('view-refresh-symbolic', 'Refresh changes', lambda _b: self.refresh(True)))
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=120)
+        self.msg = _lbl('faint', wrap=True, valign=Gtk.Align.START)
+        self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.list.connect('row-activated', self._on_row)
+        self.summary = _lbl('faint')
+        self.more = _lbl('faint', no_show_all=True)
+        sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
+        sw.add(_box(self.list, self.more, vertical=True))
+        self.stack.add_named(_box(self.msg, vertical=True), 'msg')
+        page = _box(self.summary, vertical=True, spacing=6)
+        page.pack_start(sw, True, True, 0)
+        self.stack.add_named(page, 'list')
+        self.file = _lbl('name', ellipsize=Pango.EllipsizeMode.MIDDLE, hexpand=True)
+        self.view = Gtk.TextView(editable=False, cursor_visible=False, monospace=True, wrap_mode=Gtk.WrapMode.NONE)
+        buf = self.view.get_buffer()
+        for tag, fg, bg in (('add', '#4ADE80', '#0E2316'), ('del', '#F87171', '#2A1212'),
+                            ('hunk', '#60A5FA', None), ('meta', '#8A8A8A', None)):
+            buf.create_tag(tag, foreground=fg, **({'paragraph_background': bg} if bg else {}))
+        self.diff_sw = Gtk.ScrolledWindow(vexpand=True)
+        self.diff_sw.add(self.view)
+        back = _icon_btn('go-previous-symbolic', 'Back to the file list', lambda _b: self._close_diff())
+        page = _box(_box(back, self.file, spacing=4), vertical=True, spacing=6)
+        page.pack_start(self.diff_sw, True, True, 0)
+        self.stack.add_named(page, 'diff')
+        self.pack_start(head, False, False, 0)
+        self.pack_start(self.stack, True, True, 0)
+        self.show_all()
+        self._message('No session selected.')
+        self.connect('map', lambda *_: self.refresh_if_stale())
+
+    # ---- what to follow, and when to refresh
+
+    def follow(self, cwd, status, now):
+        """Called with the focused session on every snapshot / focus change; refreshes only when it matters."""
+        if cwd != self.cwd:
+            self.cwd, self.status = cwd, status
+            self.gen += 1
+            self.cancel.cancel()             # a new target: the old repo's results are of no use
+            self.cancel, self.running = Gio.Cancellable(), False
+            self.top, self.info, self.again, self.stalled = None, {}, False, False
+            self._message('Loading…')        # never leave another repo's files (or diff) clickable
+            self.refresh(True)
+        elif status != self.status:          # e.g. busy -> idle: the agent just finished a turn
+            self.status = status
+            self.refresh()
+        elif status == 'busy' and now - self.last >= 5:   # edits show up while the agent works
+            self.refresh()
+
+    def refresh(self, force=False):
+        if self.stalled and not force:
+            return                       # git timed out here: wait for ↻ (also on reopening the window)
+        if not self.get_mapped():
+            self.dirty = True            # hidden: refresh when shown (see __init__'s 'map')
+            return
+        if not force and self.running:
+            self.again = True            # e.g. the turn ended mid-refresh: its last edits still count
+            return
+        self.dirty, self.again, self.stalled = False, False, False
+        if self.running:                 # forced while running: drop the old run
+            self.cancel.cancel()
+            self.cancel = Gio.Cancellable()
+        self.last, self.running = time.time(), True
+        gen, cwd = self.gen, self.cwd
+        if not cwd:
+            return self._done(gen, 'No folder for this session.' if cwd == '' else 'No session selected.')
+        if not GIT:
+            return self._done(gen, 'git is not installed.')
+        if not os.path.isdir(cwd):
+            return self._done(gen, 'The session\'s folder no longer exists.')
+        top = self._tops.get(cwd)
+        if top is None:
+            self._git(cwd, ['rev-parse', '--show-toplevel'], lambda out, err: self._got_top(gen, cwd, out, err))
+        else:
+            self._status(gen, top)
+
+    def refresh_if_stale(self):
+        if self.dirty or time.time() - self.last >= 5:
+            self.refresh(self.dirty)
+
+    # ---- git runs (async; results for an old target are dropped)
+
+    def _git(self, top, args, cb, ok_codes=(0,)):
+        launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE)
+        for k, v in GIT_ENV.items():
+            launcher.setenv(k, v, True)
+        for k in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE'):
+            launcher.unsetenv(k)
+        try:
+            proc = launcher.spawnv([GIT, '-C', top, *GIT_CFG, *args])
+        except (GLib.Error, TypeError, UnicodeError) as e:
+            self.running = False
+            return self._message(str(getattr(e, 'message', e)))
+        cancel = self.cancel
+        # Cancelling only stops the read; force_exit stops git itself.
+        hid = GObject.Object.connect(cancel, 'cancelled', lambda *_: proc.force_exit())
+        def too_slow():
+            timer.clear()
+            self.stalled, self.dirty = True, False   # e.g. a huge untracked tree: don't rescan it every few seconds
+            proc.force_exit()
+            return False
+        timer = [GLib.timeout_add_seconds(10, too_slow)]
+
+        def call(out, err):
+            try:
+                cb(out, err)
+            except Exception as e:       # a bug here must not leave the panel stuck "running"
+                print('changes panel error:', repr(e), file=sys.stderr)
+                self.running = False
+
+        def done(p, res):
+            if timer:
+                GLib.source_remove(timer.pop())
+            GObject.Object.disconnect(cancel, hid)
+            try:
+                _ok, out, err = p.communicate_finish(res)
+            except GLib.Error as e:
+                if not e.matches(Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED):
+                    call(None, e.message)
+                return
+            if cancel.is_cancelled():
+                return
+            code = p.get_exit_status() if p.get_if_exited() else -1
+            data = out.get_data() if out else b''
+            text = (err.get_data() if err else b'').decode('utf-8', 'replace').strip().splitlines()
+            if code in ok_codes and not (code and not data and text):   # --no-index exits 1 on errors too
+                call(data, None)
+            else:
+                call(None, 'git took too long and was stopped. Press ↻ to try again.' if code == -1
+                     else text[0] if text else f'git exit {code}')
+        proc.communicate_async(None, cancel, done)
+
+    def _got_top(self, gen, cwd, out, err):
+        if gen != self.gen:
+            return
+        if out is None:                  # not cached: a later `git init` there is picked up
+            return self._done(gen, 'Not a git repository.' if err and 'not a git repository' in err.lower() else err)
+        self._tops[cwd] = out.decode('utf-8', 'surrogateescape').strip()
+        self._status(gen, self._tops[cwd])
+
+    def _status(self, gen, top):
+        self.top = top
+        self._git(top, ['status', '--porcelain=v2', '-z', '--branch', '--untracked-files=all'],
+                  lambda out, err: self._got_status(gen, out, err))
+
+    def _got_status(self, gen, out, err):
+        if gen != self.gen:
+            return
+        if out is None:
+            return self._done(gen, err)
+        info, entries = parse_status_v2(out)
+        if info['oid'] == '(initial)' or not entries:     # no commit yet: nothing to count against
+            return self._got_numstat(gen, info, entries, {}, None)
+        self._git(self.top, [*DIFF, 'HEAD', '--numstat', '-z', '--'],
+                  lambda o, e: self._got_numstat(gen, info, entries, parse_numstat_z(o) if o is not None else {}, e))
+
+    def _got_numstat(self, gen, info, entries, numstat, _err):
+        if gen != self.gen:
+            return
+        self.info = info
+        self._done(gen, None)
+        self._show_list(merge_changes(entries, numstat))
+        if self.open:                    # keep the open diff current, if its file is still changed
+            r = next((x for x in self.rows if x['path'] == self.open['path']), None)
+            self.open = r
+            self._load_diff(r) if r else self._close_diff()
+
+    def _done(self, gen, message):
+        if gen == self.gen:
+            self.running = False
+            if message:
+                self._message(message)
+            if self.again:               # a refresh was asked for while this one ran
+                GLib.idle_add(lambda: gen == self.gen and self.refresh() and False)
+
+    # ---- list and diff
+
+    def _message(self, text):
+        self.rows, self._sig = [], None
+        self.open = self._diff = None
+        self.title.set_tooltip_text(show_path(os.fsencode(self.top or self.cwd or '')) or None)
+        _set(self.title, esc(show_path(os.fsencode(os.path.basename((self.top or self.cwd or '').rstrip('/'))))
+                             or 'Changes'))
+        _set(self.msg, esc(text))
+        self.stack.set_visible_child_name('msg')
+
+    def _show_list(self, rows):
+        i = self.info
+        branch = (i.get('head') if i.get('head') not in (None, '(detached)')
+                  else f'detached at {(i.get("oid") or "")[:7]}')
+        sync = (f' ↑{i["ahead"]}' if i.get('ahead') else '') + (f' ↓{i["behind"]}' if i.get('behind') else '')
+        self.title.set_tooltip_text(show_path(os.fsencode(self.top)))
+        _set(self.title, f'{esc(show_path(os.fsencode(os.path.basename(self.top.rstrip("/")))))}  <span foreground="#8A8A8A">'
+                         f'{esc(branch)}{sync}</span>')
+        sig = tuple((r['code'], r['path'], r['orig'], r['add'], r['dele']) for r in rows)
+        if sig != self._sig:             # rebuilding resets scrolling; only when the list really changed
+            self._sig, self.rows = sig, rows
+            for c in self.list.get_children():
+                c.destroy()
+            for r in rows[:CHANGES_MAX]:
+                self.list.add(self._row(r))
+            self.list.show_all()
+            extra = len(rows) - CHANGES_MAX
+            self.more.set_visible(extra > 0)
+            _set(self.more, f'and {extra} more')
+            add = sum(r['add'] or 0 for r in rows)
+            dele = sum(r['dele'] or 0 for r in rows)
+            _set(self.summary, f'{len(rows)} file{"s" * (len(rows) != 1)} changed  '
+                               f'<span foreground="#4ADE80">+{add}</span> <span foreground="#F87171">−{dele}</span>'
+                 if rows else 'No changes.')
+        self.stack.set_visible_child_name('diff' if self.open else 'list')
+
+    def _row(self, r):
+        name = show_path(r['path'])
+        folder, _, base = name.rstrip('/').rpartition('/')     # "nested/" (an untracked repo) keeps its name
+        code = _lbl('chg', f'chg-{"Q" if r["code"] == "?" else r["code"]}', label=r['code'], width_chars=2)
+        names = _box(_lbl('chg-name', label=base, ellipsize=Pango.EllipsizeMode.END),
+                     _lbl('faint', label=folder, ellipsize=Pango.EllipsizeMode.MIDDLE), vertical=True)
+        counts = _lbl('faint', valign=Gtk.Align.CENTER)
+        counts.set_markup('bin' if r['binary'] else 'new' if r['code'] == '?' else
+                          f'<span foreground="#4ADE80">+{r["add"]}</span> <span foreground="#F87171">−{r["dele"]}</span>'
+                          if r['add'] is not None else '')
+        box = Gtk.Box(spacing=8)
+        box.pack_start(code, False, False, 0)
+        box.pack_start(names, True, True, 0)
+        box.pack_end(counts, False, False, 0)
+        row = Gtk.ListBoxRow(can_focus=False)    # a click mustn't take the keyboard from the terminal
+        row.add(box)
+        row.set_tooltip_text(name + (f'\n(was {show_path(r["orig"])})' if r['orig'] else ''))
+        return row
+
+    def _on_row(self, _lb, row):
+        i = row.get_index()
+        if 0 <= i < len(self.rows) and self.top:
+            self.open, self._diff = self.rows[i], None
+            self.diff_sw.get_vadjustment().set_value(0)     # a new file starts at its top
+            self.view.get_buffer().set_text('')              # don't show the last file's diff meanwhile
+            self._load_diff(self.rows[i])
+            self.stack.set_visible_child_name('diff')
+
+    def _close_diff(self):
+        self.open = self._diff = None
+        self.stack.set_visible_child_name('list' if self._sig is not None else 'msg')
+
+    def _load_diff(self, r):
+        _set(self.file, esc(show_path(r['path'])))
+        size = (r['add'] or 0) + (r['dele'] or 0)
+        if size > DIFF_MAX_LINES:
+            return self._set_diff(f'Diff too large to show ({size} lines).'.encode())
+        path = os.fsdecode(r['path'])
+        if r['path'].endswith(b'/'):     # git lists an untracked repo inside this one as "name/"
+            return self._set_diff(b'A separate git repository inside this one (not tracked).')
+        if r['code'] == '?':             # no line counts for new files: check the size first (lstat: links not followed)
+            try:
+                big = os.lstat(os.path.join(self.top, path)).st_size > 1 << 20
+            except OSError:
+                big = False
+            if big:
+                return self._set_diff(b'New file too large to show (over 1 MB).')
+        if r['code'] == '?' or self.info.get('oid') == '(initial)':
+            args, ok = [*DIFF, '--no-index', '--', '/dev/null', path], (0, 1)   # 1 = "there are differences"
+        else:
+            args, ok = [*DIFF, 'HEAD', '--', *([os.fsdecode(r['orig'])] if r['orig'] else []), path], (0,)
+        gen = self.gen
+        self._git(self.top, args, lambda out, err: gen == self.gen and self.open is r and
+                  self._set_diff(out or (err or 'No diff.').encode()), ok)
+
+    def _set_diff(self, data):
+        if data == self._diff:            # same text: keep the scroll position
+            return
+        self._diff = data
+        adj = self.diff_sw.get_vadjustment()
+        keep = adj.get_value()
+        buf = self.view.get_buffer()
+        buf.set_text('')
+        lines = data[:1 << 20].decode('utf-8', 'replace').split('\n')
+        cut = len(lines) > DIFF_MAX_LINES or len(data) > 1 << 20
+        it = buf.get_end_iter()
+        for line in lines[:DIFF_MAX_LINES]:
+            kind = diff_line_kind(line)
+            buf.insert_with_tags_by_name(it, line + '\n', kind) if kind != 'ctx' else buf.insert(it, line + '\n')
+        if cut:
+            buf.insert_with_tags_by_name(it, '… diff truncated\n', 'meta')
+        GLib.idle_add(adj.set_value, keep)
+
+
 _LOGOS = {}
 PREFS = os.path.join(CACHE_DIR, 'prefs.json')
 
@@ -1892,6 +2315,24 @@ def _section(title):
 SIDEBAR_W = 300
 HAVE_TERMS = bool(Vte and TMUX)     # embedded terminals need Vte and tmux; otherwise sessions open in gnome-terminal
 TERM_FG, TERM_BG = '#E6E6E6', '#0B0B0B'
+QUESTION_BG = '#3B6FB6'      # Claude Code's "your message" bar (greys 236/237) is hard to see on black
+
+
+def term_palette():
+    """VTE's default 256 colours (xterm values), with greys 236/237 tinted blue."""
+    out = []
+    for i in range(256):
+        if i < 16:                       # bit 1/2/4 = red/green/blue; 8-15 are 0x3F brighter
+            rgb = tuple((0xC0 if i & bit else 0) + (0x3F if i > 7 else 0) for bit in (1, 2, 4))
+        elif i < 232:
+            j = i - 16
+            rgb = tuple(v * 40 + 55 if v else 0 for v in (j // 36, j // 6 % 6, j % 6))
+        else:
+            rgb = (8 + (i - 232) * 10,) * 3
+        c = Gdk.RGBA()
+        c.parse(QUESTION_BG if i in (236, 237) else '#%02X%02X%02X' % rgb)
+        out.append(c)
+    return out
 
 
 def place_slot(shown, focused, name):
@@ -1931,7 +2372,7 @@ class Term:
         fg, bg = Gdk.RGBA(), Gdk.RGBA()
         fg.parse(TERM_FG)
         bg.parse(TERM_BG)
-        v.set_colors(fg, bg, None)
+        v.set_colors(fg, bg, term_palette())
         v.connect('key-press-event', self._on_key)
         v.connect('focus-in-event', lambda *_: ws.focus(self) or False)
         v.connect('child-exited', lambda *_: ws.close_tab(self, kill=False))   # its tmux session is gone
@@ -2074,6 +2515,15 @@ class Workspace(Gtk.Window):
                                         focus_on_click=False)
         self.details.connect('toggled', lambda b: (_save_pref('details', b.get_active()), self._update_card()))
         hb.pack_end(self.details)
+        # Changes panel: on by default only on wide screens (a 2x2 grid next to it needs the room).
+        disp = Gdk.Display.get_default()
+        mon = disp.get_primary_monitor() or disp.get_monitor(0)
+        wide = bool(mon) and mon.get_geometry().width >= 1600
+        self.changes_btn = Gtk.ToggleButton(image=Gtk.Image.new_from_icon_name('document-edit-symbolic',
+                                                                               Gtk.IconSize.BUTTON),
+                                            active=_load_pref('changes', wide), focus_on_click=False,
+                                            tooltip_text='Show changed files (git)')
+        hb.pack_end(self.changes_btn)
         hb.show_all()
         self.set_titlebar(hb)
 
@@ -2130,11 +2580,25 @@ class Workspace(Gtk.Window):
         self.area = Gtk.Box()
         main = _box(tabs_sw, vertical=True, spacing=8, margin=10)
         main.pack_start(self.area, True, True, 0)
+        self.changes = ChangesPanel()
+        self.changes.set_no_show_all(True)
+        self.changes.set_visible(self.changes_btn.get_active())
+        self.changes_btn.connect('toggled', self._on_changes)
+        center = Gtk.Paned(wide_handle=True)
+        center.pack1(main, True, False)
+        center.pack2(self.changes, False, True)          # may shrink: never forces the window wider
+
+        def place(_p, alloc):                             # panel starts 340 px wide, once laid out
+            if alloc.width > 700:
+                center.disconnect(hid)
+                GLib.idle_add(center.set_position, alloc.width - 340)
+        hid = center.connect('size-allocate', place)
         paned = Gtk.Paned()
         paned.pack1(sidebar, False, False)
-        paned.pack2(main, True, False)
+        paned.pack2(center, True, False)
         self.add(paned)
         paned.show_all()
+        self.connect('focus-in-event', lambda *_: self.changes.refresh_if_stale() or False)
         self._layout()
 
     # ---- sessions and tabs
@@ -2381,6 +2845,10 @@ class Workspace(Gtk.Window):
         self._update_side(snap, now)
         self._update_card(now)
 
+    def _on_changes(self, btn):
+        _save_pref('changes', btn.get_active())
+        self.changes.set_visible(btn.get_active())       # showing it maps it, which refreshes
+
     def _update_card(self, now=None):
         now = now or time.time()
         rows = self._rows()
@@ -2394,6 +2862,11 @@ class Workspace(Gtk.Window):
         if r:
             self.card.set(r, now)
         self.card.set_visible(bool(r) and (preview or self.details.get_active()))
+        # The Changes panel follows the same session; a tab without a row yet uses its pane's folder.
+        # It gets a repo root, so a cd inside one repo changes nothing; /add-dir repos count via work_cwd.
+        cwd = changes_target(r.get('work_cwd'), r['cwd']) if r else \
+            changes_target(None, self.pane(t.name).get('cwd', '')) if t else None
+        self.changes.follow(cwd, r and r['status'], now)
 
     def _line(self, r, now):
         folder = os.path.basename(r['cwd'].rstrip('/')) or '~'

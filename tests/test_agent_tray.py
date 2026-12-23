@@ -1,5 +1,6 @@
 """Unit tests for agent_tray's pure helpers. Run: python3 -m unittest discover -s tests"""
 import importlib.util
+import json
 import os
 import tempfile
 import time
@@ -272,6 +273,155 @@ class HookTest(unittest.TestCase):
         self.assertIn('agent_tray_hook.py --hook', cmd)
         self.assertTrue(cmd.endswith(' || true'))
         self.assertIn(' -I -S ', cmd)
+
+
+
+@unittest.skipUnless(at.GIT, 'git not installed')
+class GitParseTest(unittest.TestCase):
+    """The panel's parsers against real git output from a throwaway repo."""
+
+    def git(self, *args, check=True):
+        import subprocess
+        env = dict(os.environ, **at.GIT_ENV, GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1',
+                   GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t', GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@t')
+        return subprocess.run([at.GIT, '-C', self.d, *at.GIT_CFG, *args], env=env, check=check,
+                              capture_output=True).stdout
+
+    def write(self, name, data):
+        path = os.path.join(self.d.encode(), name if isinstance(name, bytes) else name.encode())
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'wb') as f:
+            f.write(data)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = self.tmp.name
+        self.git('init', '-q', '-b', 'main')
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def changes(self):
+        info, entries = at.parse_status_v2(self.git('status', '--porcelain=v2', '-z', '--branch',
+                                                     '--untracked-files=all'))
+        num = {} if info['oid'] == '(initial)' else at.parse_numstat_z(
+            self.git(*at.DIFF, 'HEAD', '--numstat', '-z', '--'))
+        return info, {r['path']: r for r in at.merge_changes(entries, num)}
+
+    def test_unborn_branch(self):
+        self.write('a.txt', b'x\n')
+        self.git('add', 'a.txt')
+        info, rows = self.changes()
+        self.assertEqual((info['oid'], info['head']), ('(initial)', 'main'))
+        self.assertEqual(rows[b'a.txt']['code'], 'A')
+
+    def test_every_kind_of_change(self):
+        self.write('keep.txt', b'1\n2\n3\n')
+        self.write('gone.txt', b'bye\n')
+        self.write('old name.txt', b''.join(b'line %d\n' % i for i in range(20)))
+        self.write('img.bin', b'\0\1\2')
+        self.write('sub/deep.c', b'int x;\n')
+        self.git('add', '-A')
+        self.git('commit', '-q', '-m', 'base')
+        self.write('keep.txt', b'1\nTWO\n3\n4\n')                        # modified: +2 -1
+        os.remove(os.path.join(self.d, 'gone.txt'))                     # deleted
+        self.git('mv', 'old name.txt', 'new name.txt')                  # renamed, path with a space
+        self.write('img.bin', b'\0\1\2\3')                              # binary
+        self.write('staged.txt', b'new\n')
+        self.git('add', 'staged.txt')                                   # added
+        self.write('staged-then-edited.txt', b'v1\n')
+        self.git('add', 'staged-then-edited.txt')
+        self.write('staged-then-edited.txt', b'v2\n')                  # AM: still new against HEAD
+        self.write(b'odd [1]\nname.txt', b'?\n')                       # untracked, glob chars + newline
+        self.write('fresh/dir/x.txt', b'u\n')                           # untracked inside a new folder
+        info, rows = self.changes()
+        self.assertEqual(info['head'], 'main')
+        got = {p: (r['code'], r['add'], r['dele'], r['binary']) for p, r in rows.items()}
+        self.assertEqual(got[b'keep.txt'], ('M', 2, 1, False))
+        self.assertEqual(got[b'gone.txt'], ('D', 0, 1, False))
+        self.assertEqual(got[b'new name.txt'][0], 'R')
+        self.assertEqual(rows[b'new name.txt']['orig'], b'old name.txt')
+        self.assertEqual(got[b'img.bin'], ('M', None, None, True))
+        self.assertEqual(got[b'staged.txt'], ('A', 1, 0, False))
+        self.assertEqual(got[b'staged-then-edited.txt'][0], 'A')
+        self.assertEqual(got[b'odd [1]\nname.txt'][0], '?')
+        self.assertEqual(got[b'fresh/dir/x.txt'][0], '?')
+        self.assertEqual(at.show_path(b'odd [1]\nname.txt'), 'odd [1]\ufffdname.txt')
+
+    def test_conflict_and_upstream(self):
+        self.write('c.txt', b'base\n')
+        self.git('add', '-A')
+        self.git('commit', '-q', '-m', 'base')
+        self.git('checkout', '-q', '-b', 'other')
+        self.write('c.txt', b'other\n')
+        self.git('commit', '-qam', 'other')
+        self.git('checkout', '-q', 'main')
+        self.write('c.txt', b'main\n')
+        self.git('commit', '-qam', 'main')
+        self.git('branch', '-q', '--set-upstream-to', 'other')
+        self.git('merge', '-q', 'other', check=False)
+        info, rows = self.changes()
+        self.assertEqual(rows[b'c.txt']['code'], 'U')
+        self.assertEqual((info['upstream'], info['ahead'], info['behind']), ('other', 1, 1))
+
+    def test_diff_line_kinds(self):
+        kinds = [at.diff_line_kind(x) for x in
+                 ('diff --git a/x b/x', '--- a/x', '+++ b/x', '@@ -1 +1 @@', '+new', '-old', ' same', 'Binary files a and b differ')]
+        self.assertEqual(kinds, ['meta', 'meta', 'meta', 'hunk', 'add', 'del', 'ctx', 'meta'])
+
+
+
+
+class WorkFolderTest(unittest.TestCase):
+    """The Changes panel follows where Claude works now (e.g. after /add-dir), not only the start folder."""
+
+    def test_transcript_keeps_start_and_latest_folder(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, 's.jsonl')
+            lines = [{'type': 'user', 'cwd': '/start', 'message': {'role': 'user', 'content': 'hi'}},
+                     {'type': 'assistant', 'cwd': '/other/repo/sub', 'message': {'role': 'assistant', 'content': []}},
+                     {'type': 'user', 'cwd': '/agent/side', 'isSidechain': True, 'message': {'role': 'user', 'content': 'x'}}]
+            with open(p, 'w') as f:
+                f.write(''.join(json.dumps(x, separators=(',', ':')) + '\n' for x in lines))
+            t = at.Transcript(p)
+            t.update()
+            self.assertEqual((t.cwd, t.cwd_last), ('/start', '/other/repo/sub'))
+
+    def test_git_root(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, 'repo', '.git'))
+            os.makedirs(os.path.join(d, 'repo', 'a', 'b'))
+            os.makedirs(os.path.join(d, 'wt'))
+            open(os.path.join(d, 'wt', '.git'), 'w').close()       # worktrees and submodules have a .git file
+            self.assertEqual(at.git_root(os.path.join(d, 'repo', 'a', 'b')), os.path.join(d, 'repo'))
+            self.assertEqual(at.git_root(os.path.join(d, 'wt')), os.path.join(d, 'wt'))
+            self.assertIsNone(at.git_root(''))
+
+    def test_changes_target(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            start, other, plain = (os.path.join(d, x) for x in ('start', 'other', 'plain'))
+            for repo in (start, other):
+                os.makedirs(os.path.join(repo, '.git'))
+            os.makedirs(os.path.join(other, 'sub'))
+            os.makedirs(plain)
+            self.assertEqual(at.changes_target(os.path.join(other, 'sub'), start), other)   # /add-dir repo wins
+            self.assertEqual(at.changes_target(os.path.join(other, 'deleted/build'), start), other)
+            self.assertEqual(at.changes_target(plain, start), start)                       # cd /tmp: start's repo
+            self.assertEqual(at.changes_target(None, plain), plain)                        # no repo: panel says so
+            self.assertEqual(at.changes_target(None, ''), '')
+
+
+class PaletteTest(unittest.TestCase):
+    def test_only_the_question_greys_change(self):
+        hexes = ['#%02X%02X%02X' % tuple(round(x * 255) for x in (c.red, c.green, c.blue)) for c in at.term_palette()]
+        self.assertEqual(len(hexes), 256)
+        # Values measured from VTE's own default palette.
+        for i, want in {0: '#000000', 1: '#C00000', 7: '#C0C0C0', 8: '#3F3F3F', 9: '#FF3F3F', 15: '#FFFFFF',
+                        100: '#878700', 232: '#080808', 240: '#585858', 255: '#EEEEEE'}.items():
+            self.assertEqual(hexes[i], want, i)
+        self.assertEqual(hexes[236], at.QUESTION_BG)
+        self.assertEqual(hexes[237], at.QUESTION_BG)
 
 
 if __name__ == '__main__':
