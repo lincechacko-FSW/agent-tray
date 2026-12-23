@@ -306,7 +306,7 @@ Edit these constants in `agent_tray.py` (search for the name), then restart the 
 - `~/.claude/sessions/<pid>.json`: one file per open session, with name, folder, start time, and busy/idle status with a timestamp. The app checks each PID is still alive to spot stale files.
 - `~/.claude/projects/<project>/<session-id>.jsonl`: each session's history, with the model and token usage of every response. Subagent histories are in `<session-id>/subagents/`.
 
-**Agent Tray's Claude hooks** (`agent-tray --hook`, about 40 ms per event) write `~/.cache/agent-tray/claude/<session-id>.json`:
+**Agent Tray's Claude hooks** (`agent_tray_hook.py`, a small standard-library-only script that takes about 15 ms per event) write `~/.cache/agent-tray/claude/<session-id>.json`:
 - `UserPromptSubmit` → busy (and remembers when the turn started)
 - `Notification` with `permission_prompt` → ⏳ waiting ("needs attention" popup)
 - `Stop` → idle ("finished" popup, exactly once per turn)

@@ -19,12 +19,16 @@ import traceback
 import wave
 from datetime import datetime
 
+if os.path.dirname(os.path.realpath(__file__)) not in sys.path:     # the hook module sits next to this file
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from agent_tray_hook import HOOK_DIR, HOOK_EVENTS, run_hook        # noqa: E402
+
 HOME = os.path.expanduser('~')
 CLAUDE_DIR = os.path.join(HOME, '.claude')
 SESS_DIR = os.path.join(CLAUDE_DIR, 'sessions')
 PROJ_DIR = os.path.join(CLAUDE_DIR, 'projects')
 CODEX_DIR = os.path.join(HOME, '.codex')
-CACHE_DIR = os.path.join(os.environ.get('XDG_CACHE_HOME', os.path.join(HOME, '.cache')), 'agent-tray')
+CACHE_DIR = os.path.join(os.environ.get('XDG_CACHE_HOME') or os.path.join(HOME, '.cache'), 'agent-tray')
 
 POLL_S = 3            # fast tick: live sessions + their transcripts
 SLOW_S = 30           # slow tick: rescan all projects for ended / today's files
@@ -969,78 +973,14 @@ def _children(pid):
 
 # ---------------------------------------------------------------- Claude Code hooks (exact status)
 
-HOOK_DIR = os.path.join(CACHE_DIR, 'claude')
-HOOK_EVENTS = ('SessionStart', 'UserPromptSubmit', 'Notification', 'Stop', 'SessionEnd')
 CLAUDE_SETTINGS = os.path.join(CLAUDE_DIR, 'settings.json')
-
-
-def _claude_ancestor(pid):
-    # Hooks run under a shell; walk up to the claude process that owns the session.
-    for _ in range(6):
-        try:
-            with open(f'/proc/{pid}/stat', 'rb') as f:
-                st = f.read()
-        except OSError:
-            return None
-        lp, rp = st.find(b'('), st.rfind(b')')
-        if st[lp + 1:rp] == b'claude':
-            return pid
-        pid = int(st[rp + 2:].split()[1])
-        if pid <= 1:
-            return None
-    return None
-
-
-def run_hook():
-    """`--hook`: Claude Code calls this on each hook event; it records the session's status and exits."""
-    try:
-        ev = json.load(sys.stdin)
-    except ValueError:
-        return
-    sid, name = ev.get('session_id'), ev.get('hook_event_name')
-    if not sid or name not in HOOK_EVENTS:
-        return
-    path = os.path.join(HOOK_DIR, f'{sid}.json')
-    if name == 'SessionEnd':
-        try:
-            os.remove(path)
-        except OSError:
-            pass
-        return
-    try:
-        with open(path) as f:
-            rec = json.load(f)
-    except (OSError, ValueError):
-        rec = {}
-    now = time.time()
-    if name == 'UserPromptSubmit':
-        rec.update(status='busy', turn_start=now)
-    elif name == 'Stop':
-        rec['status'] = 'idle'
-    elif name == 'Notification':
-        if not _is_permission_prompt(ev):
-            return                           # "waiting for your input" reminders don't change the status
-        rec['status'] = 'waiting'
-    else:                                    # SessionStart
-        rec.setdefault('status', 'idle')
-    rec.update(session_id=sid, since=now, cwd=ev.get('cwd'), transcript=ev.get('transcript_path'),
-               pid=_claude_ancestor(os.getppid()))
-    os.makedirs(HOOK_DIR, exist_ok=True)
-    tmp = f'{path}.{os.getpid()}.tmp'
-    with open(tmp, 'w') as f:
-        json.dump(rec, f)
-    os.replace(tmp, path)                    # atomic, so the tray never reads half a file
-
-
-def _is_permission_prompt(ev):
-    kind = ev.get('notification_type') or ''
-    if kind:
-        return 'permission' in kind
-    return 'permission' in (ev.get('message') or '').lower()
+HOOK_SCRIPT = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'agent_tray_hook.py')
 
 
 def _hook_command():
-    return f'{shlex.quote(sys.executable)} {shlex.quote(os.path.realpath(__file__))} --hook'
+    # --hook marks the command as ours (for _edit_hooks and install.sh); || true: a missing file must never
+    # exit 2, which Claude Code treats as "block the prompt". -I -S: fast start, no user site or PYTHON* env.
+    return f'{shlex.quote(sys.executable)} -I -S {shlex.quote(HOOK_SCRIPT)} --hook || true'
 
 
 def _edit_hooks(add):

@@ -212,5 +212,67 @@ class SameNameTest(unittest.TestCase):
         self.assertFalse(any('_first' in r for r in rows))
 
 
+
+class HookTest(unittest.TestCase):
+    """Runs the hook exactly as Claude Code does (the command install writes), in a temp cache dir."""
+    SID = '05ebd0ef-9489-4ac7-9559-e241a4d673c6'
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.file = os.path.join(self.tmp.name, 'agent-tray', 'claude', self.SID + '.json')
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def hook(self, event, sid=None, raw=None, **extra):
+        import json, subprocess
+        ev = dict(session_id=self.SID if sid is None else sid, hook_event_name=event, cwd='/w', **extra)
+        env = dict(os.environ, XDG_CACHE_HOME=self.tmp.name)
+        r = subprocess.run(['/bin/sh', '-c', at._hook_command()], input=raw or json.dumps(ev), env=env,
+                           capture_output=True, text=True, timeout=10)    # through a shell, as Claude Code runs it
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, '', ''))   # never prints: stdout reaches Claude
+
+    def rec(self):
+        import json
+        with open(self.file) as f:
+            return json.load(f)
+
+    def test_status_flow(self):
+        self.hook('SessionStart')
+        self.assertEqual(self.rec()['status'], 'idle')
+        self.hook('UserPromptSubmit')
+        r = self.rec()
+        self.assertEqual((r['status'], r['cwd'], r['session_id']), ('busy', '/w', self.SID))
+        self.assertIn('turn_start', r)
+        self.hook('Notification', notification_type='idle_prompt', message='Claude is waiting for your input')
+        self.assertEqual(self.rec()['status'], 'busy')            # reminders don't change the status
+        self.hook('Notification', message='Claude needs your Permission to use Bash')
+        self.assertEqual(self.rec()['status'], 'waiting')
+        self.hook('Stop')
+        self.assertEqual(self.rec()['status'], 'idle')
+        self.hook('SessionEnd')
+        self.assertFalse(os.path.exists(self.file))
+        self.assertEqual(os.listdir(os.path.dirname(self.file)), [])   # no temp files left behind
+
+    def test_rejects_bad_ids_and_records(self):
+        outside = os.path.join(self.tmp.name, 'agent-tray', 'x.json')
+        for bad in ('../x', '', 123, 'a' * 65):
+            self.hook('UserPromptSubmit', sid=bad)
+        self.hook('UserPromptSubmit', raw='[1, 2]')               # event that isn't an object
+        self.assertFalse(os.path.exists(outside))
+        self.assertFalse(os.path.exists(os.path.dirname(self.file)))
+        os.makedirs(os.path.dirname(self.file))
+        with open(self.file, 'w') as f:
+            f.write('[1, 2]')                                     # not an object: start a fresh record
+        self.hook('Stop')
+        self.assertEqual(self.rec()['status'], 'idle')
+
+    def test_command_uses_the_small_module(self):
+        cmd = at._hook_command()
+        self.assertIn('agent_tray_hook.py --hook', cmd)
+        self.assertTrue(cmd.endswith(' || true'))
+        self.assertIn(' -I -S ', cmd)
+
+
 if __name__ == '__main__':
     unittest.main()
