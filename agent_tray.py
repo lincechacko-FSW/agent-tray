@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """agent-tray: top-bar indicator for AI coding agents (Claude Code, ChatGPT / Codex): sessions, models, tokens, time."""
-import fcntl
+import collections
 import glob
 import json
 import math
@@ -12,8 +12,10 @@ import signal
 import sqlite3
 import sys
 import struct
+import subprocess
 import threading
 import time
+import traceback
 import wave
 from datetime import datetime
 
@@ -28,7 +30,8 @@ POLL_S = 3            # fast tick: live sessions + their transcripts
 SLOW_S = 30           # slow tick: rescan all projects for ended / today's files
 UI_TICK_S = 30        # re-render elapsed times even when data is unchanged
 IDLE_GAP_S = 300      # gaps between messages longer than this aren't "active" time
-ENDED_SHOWN = 10
+ENDED_SHOWN = 10      # past sessions in the top-bar menu
+HISTORY_MAX = 200     # past sessions per agent in the window's sidebar
 CTX_STD, CTX_1M = 200_000, 1_000_000
 CODEX_ACTIVE_S = 1800  # a ChatGPT / Codex thread counts as open if used this recently while its app runs
 CODEX_STALE_S = 600    # an unfinished Codex turn with no writes for this long is no longer "busy"
@@ -167,6 +170,25 @@ def _argv(pid):
         return []
 
 
+def _argv_session(argv):
+    # Session id from `--resume ID`, `-r ID`, `--session-id ID` or the `--flag=ID` forms; None otherwise.
+    for i, a in enumerate(argv[1:], 1):
+        flag, eq, val = a.partition('=')
+        if flag in ('--resume', '-r', '--session-id'):
+            if not eq:
+                val = argv[i + 1] if i + 1 < len(argv) else ''
+            return val if UUID_RE.fullmatch(val) else None      # `--resume "words"` is a picker search
+    return None
+
+
+def _slug(cwd):
+    # Claude's project-folder name for a cwd; different paths can share one folder.
+    return re.sub(r'[^A-Za-z0-9]', '-', cwd)
+
+
+UUID_RE = re.compile(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}')
+
+
 def _proc_start(pid):
     try:
         with open(f'/proc/{int(pid)}/stat', 'rb') as f:
@@ -193,6 +215,7 @@ class Monitor:
         self._ptab, self._ptime = {}, 0.0
         self._cpu = {}           # fallback claude pid -> (sampled at, cpu ticks, busy, quiet samples, since)
         self._hook_cache = {}    # hook file -> (mtime_ns, record)
+        self._errors = set()     # errors already logged
 
     def start(self):
         threading.Thread(target=self._run, daemon=True).start()
@@ -209,9 +232,30 @@ class Monitor:
                     self._last = snap
                     self.on_snapshot(snap)
             except Exception as e:  # keep the tray alive on unexpected data
-                print('scan error:', repr(e), file=sys.stderr)
+                self._log_once('scan error', e)
             self.wake.wait(POLL_S)
             self.wake.clear()
+
+    def _log_once(self, what, e):
+        # Traceback on first sight of each error (by where it was raised); the scan repeats every poll.
+        tb = traceback.extract_tb(e.__traceback__)
+        key = (what, type(e), tb[-1][:3] if tb else None)
+        if key not in self._errors:
+            if len(self._errors) > 200:
+                self._errors.clear()
+            self._errors.add(key)
+            print(f'{what}:', ''.join(traceback.format_exception(e)), file=sys.stderr, flush=True)
+
+    def _safe_row(self, p, subs, s=None):
+        # One bad session (row or transcript parse) must not stop the rest of the list from updating.
+        try:
+            return self._row(self._get(p) if p else None, [self._get(q) for q in subs], s)
+        except Exception as e:
+            self._log_once('row error', e)
+        try:                                  # keep a live session listed (no stats) so it doesn't flash "closed"
+            return self._row(None, [], s) if s else None
+        except Exception:
+            return None
 
     def _get(self, path, cls=Transcript):
         t = self.cache.get(path)
@@ -237,7 +281,7 @@ class Monitor:
             rest = st[rp + 2:].split()
             try:
                 tab[int(pid)] = (st[lp + 1:rp].decode(errors='replace'), int(rest[1]),
-                                 int(rest[11]) + int(rest[12]), int(rest[19]))
+                                 int(rest[11]) + int(rest[12]), int(rest[19]), int(rest[4]))
             except (IndexError, ValueError):
                 continue
         self._ptab, self._ptime = tab, now
@@ -267,6 +311,8 @@ class Monitor:
                 except (OSError, ValueError):
                     continue
             rec = c[1]
+            if not isinstance(rec, dict) or not rec.get('session_id'):
+                continue                             # not one of our records; never let it break the scan
             if rec.get('pid') in tab:
                 by_pid[rec['pid']] = rec
                 by_sid[rec.get('session_id')] = rec
@@ -279,21 +325,39 @@ class Monitor:
             del self._hook_cache[p]
         return by_pid, by_sid
 
-    def _fallback(self, known, now):
-        """Claude processes without a sessions/<pid>.json (Claude Code 2.1.285+): exact status from our hooks,
+    def _fallback(self, live, now):
+        """Claude processes without a sessions/<pid>.json: exact status from our hooks,
         otherwise busy/idle estimated from CPU."""
         tab = self.procs(now)
         by_pid, by_sid = self._hooks(tab)
-        claudes = {pid for pid, v in tab.items() if v[0] == 'claude' and pid not in known}
+        known = {s.get('pid') for s in live}
+        claimed = {s.get('sessionId') for s in live} | by_sid.keys()
+        argvs, guessers = {}, collections.Counter()
+        for pid in [p for p, v in tab.items() if v[0] == 'claude' and p not in known]:
+            argvs[pid] = a = _argv(pid)
+            if len(a) > 1 and (a[1] in CLAUDE_SUBCMDS or '--chrome-native-host' in a):
+                continue                     # helpers, not sessions: never write a session transcript
+            sid = _argv_session(a)
+            if sid:
+                claimed.add(sid)             # before any guessing, so a guess never takes another process's id
+            # Hook-less and no own id (plain, `-p`, or a fork): would guess from the folder.
+            if (not sid or '--fork-session' in a) and pid not in by_pid:
+                try:
+                    guessers[_slug(os.readlink(f'/proc/{pid}/cwd'))] += 1
+                except OSError:
+                    pass
+        # No terminal and no hook record = a helper like `claude --chrome-native-host`, not a session.
+        claudes = {pid for pid, v in tab.items()
+                   if v[0] == 'claude' and (v[4] or pid in by_pid) and pid not in known}
         # Claude's Bash tool runs `bash -c source …/shell-snapshots/…`, a precise "tool running" signal.
         tools = {v[1] for pid, v in tab.items()
                  if v[1] in claudes and v[0] in ('bash', 'sh', 'zsh') and 'shell-snapshots' in ' '.join(_argv(pid))}
         out = []
         for pid in claudes:
-            argv = _argv(pid)
+            argv = argvs.get(pid) or _argv(pid)
             if not argv or '-p' in argv or '--print' in argv or (len(argv) > 1 and argv[1] in CLAUDE_SUBCMDS):
                 continue
-            _comm, _ppid, ticks, start = tab[pid]
+            _comm, _ppid, ticks, start, _tty = tab[pid]
             prev = self._cpu.get(pid)
             rate = (ticks - prev[1]) / max(now - prev[0], .5) / CLK_TCK if prev else 0
             busy, quiet, since = prev[2:] if prev else (False, 0, now)
@@ -310,17 +374,18 @@ class Monitor:
                 cwd = os.readlink(f'/proc/{pid}/cwd')
             except OSError:
                 continue
-            sid = next((argv[i + 1] for i, a in enumerate(argv[:-1]) if a in ('--resume', '-r')), None)
-            if not sid:                      # plain `claude`: its session is the newest history in that folder
-                hits = glob.glob(os.path.join(PROJ_DIR, re.sub(r'[^A-Za-z0-9]', '-', cwd), '*.jsonl'))
-                sid = os.path.basename(max(hits, key=os.path.getmtime))[:-6] if hits else None
-            rec = by_pid.get(pid) or by_sid.get(sid)
+            # A fork writes a new transcript; the id in its argv belongs to the original session.
+            sid = None if '--fork-session' in argv else _argv_session(argv)
+            rec = by_pid.get(pid) or (sid and by_sid.get(sid))
+            if not sid and not rec and guessers[_slug(cwd)] <= 1:   # two guessers in one folder: can't tell apart
+                sid = self._guess_sid(cwd, BOOT_TIME + start / CLK_TCK, claimed)
+            claimed.add(sid or (rec or {}).get('session_id'))
             if rec:
                 status, stale = rec.get('status', 'idle'), False
                 # Stop doesn't fire on Esc; a long-quiet "busy" is shown idle, flagged estimated so no popup fires.
                 if status == 'busy' and quiet * POLL_S >= CLAUDE_STALE_S and now - rec.get('since', now) >= CLAUDE_STALE_S:
                     status, stale = 'idle', True
-                out.append({'pid': pid, 'procStart': str(start), 'sessionId': rec['session_id'], 'cwd': rec.get('cwd') or cwd,
+                out.append({'pid': pid, 'procStart': str(start), 'sessionId': rec.get('session_id'), 'cwd': rec.get('cwd') or cwd,
                             'startedAt': (BOOT_TIME + start / CLK_TCK) * 1000, 'status': status,
                             'statusUpdatedAt': rec.get('since', now) * 1000, 'turn_start': rec.get('turn_start'),
                             'estimated': stale})
@@ -331,6 +396,22 @@ class Monitor:
         for pid in self._cpu.keys() - claudes:
             del self._cpu[pid]
         return out
+
+    @staticmethod
+    def _guess_sid(cwd, started, claimed):
+        # Hook-less plain `claude` / `claude -c`: newest transcript in its folder written since the process
+        # started and not owned by another live session; None before its first message.
+        best = None
+        for p in glob.glob(os.path.join(PROJ_DIR, _slug(cwd), '*.jsonl')):
+            sid = os.path.basename(p)[:-6]
+            try:
+                mt = os.path.getmtime(p)
+            except OSError:
+                continue
+            # +1 s: BOOT_TIME is whole seconds, so a just-quit session's last write must not count.
+            if mt >= started + 1 and sid not in claimed and (best is None or mt > best[0]):
+                best = (mt, sid)
+        return best and best[1]
 
     def _live(self):
         live, seen = [], set()
@@ -355,6 +436,8 @@ class Monitor:
                 except (OSError, ValueError):
                     continue
             s = c[1]
+            if not isinstance(s, dict):
+                continue
             # procStart guards against a stale file whose PID was reused by another process.
             st, want = _proc_start(s.get('pid')), s.get('procStart')
             if st is not None and (want is None or st == str(want)):
@@ -393,7 +476,8 @@ class Monitor:
             except OSError:
                 pass
         files.sort(reverse=True)
-        self.recent = [p for _, p in files[:ENDED_SHOWN * 2]]
+        # shortcut: every past transcript is parsed before the first snapshot; cap new parses per scan if startup gets slow.
+        self.recent = [p for _, p in files[:HISTORY_MAX]]
         today = [p for m, p in files if m >= midnight]
         for p in glob.glob(os.path.join(PROJ_DIR, '*', '*', 'subagents', '*.jsonl')):
             try:
@@ -417,7 +501,8 @@ class Monitor:
         title = t and (t.title or t.ai_title)
         status = (s.get('status') or 'idle') if s else 'ended'
         s = s or {}
-        name = s.get('name') or title or sid[:8]
+        # No sid yet: a fresh `claude` before its first message has no transcript.
+        name = s.get('name') or title or (sid[:8] if sid else os.path.basename(s.get('cwd') or '') or 'claude')
         return {
             'agent': 'claude',
             'key': f'claude:{s.get("pid") or sid}',
@@ -442,12 +527,13 @@ class Monitor:
             'window': window,
             'cost': t and t.cost,
             'api_ms': t and t.api_ms,
+            '_first': t and t.first_ts,      # conversation start, for telling same-named sessions apart (popped in scan)
         }
 
     def scan(self):
         now = time.time()
         live = self._live()
-        live = sorted(live + self._fallback({s.get('pid') for s in live}, now), key=lambda s: s.get('startedAt') or 0)
+        live = sorted(live + self._fallback(live, now), key=lambda s: s.get('startedAt') or 0)
         slow = self.force or now - self.last_slow >= SLOW_S
         if slow:
             self.force, self.last_slow = False, now
@@ -461,7 +547,9 @@ class Monitor:
             keep.update(subs)
             if p:
                 keep.add(p)
-            rows.append(self._row(self._get(p) if p else None, [self._get(q) for q in subs], s))
+            r = self._safe_row(p, subs, s)
+            if r:
+                rows.append(r)
 
         ended = []
         for p in self.recent:
@@ -470,18 +558,35 @@ class Monitor:
             subs = self._subagents(p)
             keep.add(p)
             keep.update(subs)
-            ended.append(self._row(self._get(p), [self._get(q) for q in subs]))
-            if len(ended) == ENDED_SHOWN:
+            r = self._safe_row(p, subs)
+            if r:
+                ended.append(r)
+            if len(ended) == HISTORY_MAX:
                 break
+
+        tag_same_names(rows + ended)
 
         c_live, c_ended, c_keep, limits = self.codex.scan(now)
         rows += c_live
+        panes, held = tmux_panes(), {}
+        for name, pane in panes.items():
+            if pane['agent'] == 'codex' and not pane['dead']:
+                # The npm codex launcher is a node process that runs the real codex as its child.
+                for pid in [pane['pid']] + _children(pane['pid']):
+                    for path in CodexSource._open_rollouts(pid):
+                        m = UUID_RE.search(os.path.basename(path))
+                        if m:
+                            held[m.group(0)] = (name, pid, _proc_start(pid))
+        match_tmux(rows, panes, held)
         keep |= c_keep
-        ended = sorted(ended + c_ended, key=lambda r: r['last'] or 0, reverse=True)[:ENDED_SHOWN]
+        ended = sorted(ended + c_ended, key=lambda r: r['last'] or 0, reverse=True)   # the menu shows the first ENDED_SHOWN
 
         if slow:
             for p in self.today:
-                self._get(p)
+                try:
+                    self._get(p)
+                except Exception as e:       # one bad transcript must not drop the snapshot
+                    self._log_once('today error', e)
             keep.update(self.today)
             for p in self.cache.keys() - keep:
                 del self.cache[p]
@@ -493,7 +598,23 @@ class Monitor:
             if b:
                 io += b[0]
                 cr += b[1]
-        return {'live': rows, 'ended': ended, 'today': [io, cr], 'limits': limits}
+        return {'live': rows, 'ended': ended, 'today': [io, cr], 'limits': limits, 'tmux': panes, 'time': now}
+
+
+def fmt_start(ts):
+    tm = time.localtime(ts)
+    return f'{tm.tm_mday} {time.strftime("%b %H:%M", tm)}'
+
+
+def tag_same_names(rows):
+    """Claude sessions sharing a name (often the same auto title) get their start time, popping '_first'."""
+    counts = {}
+    for r in rows:
+        counts[r['name']] = counts.get(r['name'], 0) + 1
+    for r in rows:
+        first = r.pop('_first', None)
+        if counts[r['name']] > 1 and first:
+            r['name'] += ' · ' + fmt_start(first)
 
 
 class CodexTranscript(Transcript):
@@ -588,7 +709,7 @@ class CodexSource:
                     'SELECT id, rollout_path, cwd, title, name, model, originator, '
                     'COALESCE(updated_at_ms, updated_at * 1000) AS updated_ms, '
                     'COALESCE(created_at_ms, created_at * 1000) AS created_ms '
-                    'FROM threads WHERE archived = 0 ORDER BY updated_ms DESC LIMIT ?', (ENDED_SHOWN * 2,)).fetchall()
+                    'FROM threads WHERE archived = 0 ORDER BY updated_ms DESC LIMIT ?', (HISTORY_MAX,)).fetchall()
             finally:
                 con.close()
         except sqlite3.Error as e:
@@ -695,8 +816,155 @@ class CodexSource:
                 first, started = r.pop('_hint')
                 if counts[r['name']] > 1:
                     r['name'] += ''.join((f' · "{first[:20]}"' if first else '',
-                                          time.strftime(' · %H:%M', time.localtime(started)) if started else ''))
+                                          ' · ' + fmt_start(started) if started else ''))
         return live, ended, keep, limits and limits[1]
+
+
+# ---------------------------------------------------------------- tmux: sessions opened in the app window
+
+TMUX = shutil.which('tmux')
+TMUX_SOCK = 'agent-tray'        # private server (tmux -L), never the user's own tmux
+TMUX_CONF = os.path.join(CACHE_DIR, 'tmux.conf')
+TMUX_UNIT = 'agent-tray-tmux'
+TMUX_CONF_TEXT = """\
+# Written by Agent Tray for its own tmux server (tmux -L agent-tray); changes here are overwritten.
+# No prefix key, so Ctrl+B and Esc reach Claude Code / Codex. Mouse wheel scrolls the history.
+set -g prefix None
+unbind-key -a -T prefix
+set -g status off
+set -g mouse on
+set -g escape-time 10
+set -g remain-on-exit on
+set -g default-terminal tmux-256color
+set -g extended-keys on
+set -g history-limit 50000
+"""
+# Each agent gets its own systemd scope (like a terminal tab), so one OOM kill can't take every session;
+# systemd-run --scope execs in place, so the pane pid stays the agent's pid.
+_USER_SYSTEMD = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}', 'systemd', 'private')
+PANE_EXEC = ('exec systemd-run --user --scope --collect --quiet -- "$0" "$@"'
+             if shutil.which('systemd-run') and os.path.exists(_USER_SYSTEMD) else 'exec "$0" "$@"')
+TMUX_FMT = '#{session_name}\t#{pane_pid}\t#{pane_dead}\t#{@agent}\t#{@sid}\t#{pane_start_path}'
+
+
+def tmux(*args):
+    """Runs one command on the app's private tmux server; its stdout, or None if it failed."""
+    if not TMUX:
+        return None
+    env = {k: v for k, v in os.environ.items() if k not in ('TMUX', 'TMUX_PANE')}
+    try:
+        p = subprocess.run([TMUX, '-L', TMUX_SOCK, '-f', TMUX_CONF, *args], env=env,
+                           capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print('tmux', args[0], 'failed:', e, file=sys.stderr)
+        return None
+    return p.stdout if p.returncode == 0 else None
+
+
+def tmux_socket():
+    return os.path.join(os.environ.get('TMUX_TMPDIR') or '/tmp', f'tmux-{os.getuid()}', TMUX_SOCK)
+
+
+def tmux_target(name):
+    return f'={name}:'           # exact session name; plain "at-1" would also match "at-10"
+
+
+def tmux_parse(out):
+    """list-panes output -> {session: {'pid', 'dead', 'agent', 'sid', 'cwd'}}."""
+    panes = {}
+    for line in (out or '').splitlines():
+        f = line.split('\t')
+        if len(f) == 6 and f[1].isdigit():
+            panes[f[0]] = {'pid': int(f[1]), 'dead': f[2] == '1', 'agent': f[3], 'sid': f[4] or None, 'cwd': f[5]}
+    return panes
+
+
+def tmux_panes():
+    # Checks the socket first, so a scan never runs tmux while its server isn't up.
+    if not os.path.exists(tmux_socket()):
+        return {}
+    return tmux_parse(tmux('list-panes', '-a', '-F', TMUX_FMT))
+
+
+def tmux_server():
+    """Starts the private server as its own systemd user service, so it outlives the app; False if unavailable."""
+    if not TMUX:
+        return False
+    try:
+        with open(TMUX_CONF) as f:
+            same = f.read() == TMUX_CONF_TEXT
+    except OSError:
+        same = False
+    if not same:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        with open(TMUX_CONF, 'w') as f:
+            f.write(TMUX_CONF_TEXT)
+    if tmux('list-sessions') is not None:
+        if not same:                         # updated app, server still running: apply the new settings
+            tmux('source-file', TMUX_CONF)
+        return True
+    try:
+        p = subprocess.run(['systemd-run', '--user', '--quiet', '--collect', f'--unit={TMUX_UNIT}', '--',
+                            TMUX, '-L', TMUX_SOCK, '-f', TMUX_CONF, '-D'], timeout=10, capture_output=True, text=True)
+        if p.returncode:
+            print('systemd-run failed; tmux will start its own server:', p.stderr.strip(), file=sys.stderr)
+            return True
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print('systemd-run failed; tmux will start its own server:', e, file=sys.stderr)
+        return True
+    for _ in range(40):
+        if tmux('list-sessions') is not None:
+            return True
+        time.sleep(0.05)
+    return True                  # new-session starts a server itself if the service didn't come up
+
+
+def tmux_new(agent, cwd, argv, sid=None):
+    """New detached tmux session running argv through a login shell (the user's PATH); its name, or None."""
+    if not tmux_server():
+        return None
+    taken = set((tmux('list-sessions', '-F', '#{session_name}') or '').split())
+    n = 1
+    while f'at-{n}' in taken:
+        n += 1
+    name = f'at-{n}'
+    cwd = cwd if os.path.isdir(cwd or '') else HOME
+    if tmux('new-session', '-d', '-s', name, '-c', cwd, '-x', '160', '-y', '48', '--',
+            'bash', '-lc', PANE_EXEC, *argv) is None:
+        return None
+    tmux('set-option', '-t', tmux_target(name), '@agent', agent)
+    if sid:
+        tmux('set-option', '-t', tmux_target(name), '@sid', sid)
+    return name
+
+
+def tmux_resume(name, argv):
+    # Restarts the agent in the same dead pane. No -k: tmux refuses a live pane, so a stale "ended" never kills one.
+    return tmux('respawn-pane', '-t', tmux_target(name), '--', 'bash', '-lc', PANE_EXEC, *argv) is not None
+
+
+def tmux_dead(name):
+    # Asked right before acting, not taken from a snapshot that may be seconds old.
+    return (tmux('display-message', '-p', '-t', tmux_target(name), '#{pane_dead}') or '').strip() == '1'
+
+
+def match_tmux(rows, panes, held):
+    """Sets r['tmux'] on rows running in one of the app's tmux sessions: Claude by pane pid (the pane execs
+    the agent), Codex by the rollout file its process holds open (held: thread id -> (name, pid, start))."""
+    by_pid = {p['pid']: name for name, p in panes.items() if not p['dead']}
+    for r in rows:
+        if r['agent'] == 'claude':
+            r['tmux'] = by_pid.get(r['pid'])
+        else:
+            r['tmux'], r['tmux_pid'], r['tmux_start'] = held.get(r['sid'], (None, None, None))
+
+
+def _children(pid):
+    try:
+        with open(f'/proc/{pid}/task/{pid}/children') as f:
+            return [int(x) for x in f.read().split()]
+    except (OSError, ValueError):
+        return []
 
 
 # ---------------------------------------------------------------- Claude Code hooks (exact status)
@@ -804,6 +1072,7 @@ def _edit_hooks(add):
     if os.path.exists(CLAUDE_SETTINGS):
         shutil.copy2(CLAUDE_SETTINGS, f'{CLAUDE_SETTINGS}.agent-tray-backup')
     tmp = CLAUDE_SETTINGS + '.agent-tray.tmp'
+    os.makedirs(CLAUDE_DIR, exist_ok=True)   # installing before Claude Code has ever run
     with open(tmp, 'w') as f:
         json.dump(cfg, f, indent=2)
         f.write('\n')
@@ -813,27 +1082,42 @@ def _edit_hooks(add):
 
 # ---------------------------------------------------------------- startup (before GTK is loaded)
 
-def _single_instance():
-    os.makedirs(CACHE_DIR, exist_ok=True)
-    lock = open(os.path.join(CACHE_DIR, 'lock'), 'w')
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        print('agent-tray is already running (look for the icon in the top bar).')
-        sys.exit(0)
-    return lock
+APP_ID = 'io.github.lincechacko.AgentTray'   # D-Bus name, Wayland app_id and .desktop file name
 
 
 def _detach():
-    # Fork into the background so closing the terminal doesn't remove the icon.
+    # Started from a terminal: fork into the background so closing the terminal doesn't remove the icon.
     if os.fork():
         os._exit(0)
     os.setsid()
-    null = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
+
+
+def _log_to_file():
+    # Primary instance only: a second launch just hands over to it and must not truncate its log.
+    os.makedirs(CACHE_DIR, exist_ok=True)
     log = os.open(os.path.join(CACHE_DIR, 'agent-tray.log'), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
-    os.dup2(null, 0)
     os.dup2(log, 1)
     os.dup2(log, 2)
+
+
+def favorites_with(favs, app, add):
+    # Dock favourites with `app` pinned (appended if missing, else left where the user put it) or removed.
+    if add:
+        return list(favs) if app in favs else list(favs) + [app]
+    return [f for f in favs if f != app]
+
+
+def _dock_pin(add):
+    from gi.repository import Gio
+    src = Gio.SettingsSchemaSource.get_default()
+    if not src or not src.lookup('org.gnome.shell', True):
+        print('No GNOME Shell dock here; skipping the dock pin.')
+        return
+    s = Gio.Settings.new('org.gnome.shell')
+    favs = favorites_with(s.get_strv('favorite-apps'), 'agent-tray.desktop', False)   # old install's entry
+    s.set_strv('favorite-apps', favorites_with(favs, APP_ID + '.desktop', add))
+    Gio.Settings.sync()
 
 
 if __name__ == '__main__':
@@ -848,8 +1132,12 @@ if __name__ == '__main__':
     if '--dump' in sys.argv:
         print(json.dumps(Monitor().scan(), indent=1))
         sys.exit(0)
-    _LOCK = _single_instance()
-    if '--foreground' not in sys.argv:
+    if '--pin' in sys.argv or '--unpin' in sys.argv:
+        _dock_pin('--pin' in sys.argv)
+        sys.exit(0)
+    # Single instance is Gtk.Application's job (D-Bus): a second launch hands over and exits.
+    quick = {'--foreground', '-h', '--help', '--help-all'} & set(sys.argv)     # these must not fork first
+    if not quick and sys.stdin and sys.stdin.isatty():
         _detach()
     # Inherited from a terminal tab; gnome-terminal would try to attach new windows to that (maybe closed) tab.
     for _k in ('GNOME_TERMINAL_SCREEN', 'GNOME_TERMINAL_SERVICE'):
@@ -862,10 +1150,15 @@ gi.require_version('Pango', '1.0')
 gi.require_version('GdkPixbuf', '2.0')
 gi.require_version('AyatanaAppIndicator3', '0.1')
 from gi.repository import AyatanaAppIndicator3 as AI, Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango  # noqa: E402
+try:
+    gi.require_version('Vte', '2.91')
+    from gi.repository import Vte  # noqa: E402
+except (ValueError, ImportError):
+    Vte = None    # no embedded terminals: sessions open in gnome-terminal as before
 
 NAVY, DUSK = ('#2B4A86', '#0A1026'), ('#3B4150', '#181B22')
 SPARK, SPARK_GREY, PLANET_GREEN = '#C9B6FF', '#A3A8B3', ('#7CF2A8', '#1C9A52')
-CLAUDE_C, CODEX_C = '#E8835C', '#10A37F'   # per-agent colours used in the menu and dashboard
+CLAUDE_C, CODEX_C = '#E8835C', '#10A37F'   # per-agent colours used in the menu and window
 RING, RING_GREY, SAT_GLOW = '#FFDCC8', '#9CA3AF', '#6FF7E0'
 AMBER, RED = ('#FCD34D', '#D97706'), ('#F87171', '#B91C1C')
 ANIM_MS = {'spawn': 85, 'done': 120, 'close': 110, 'warn': 110, 'full': 110, 'orbit': 200, 'ignite': 80}
@@ -1124,7 +1417,7 @@ class Notifier:
         else:
             hints['suppress-sound'] = GLib.Variant('b', True)
         args = GLib.Variant('(susssasa{sv}i)', ('Agent Tray', self.ids.get(key, 0), icon, title, body,
-                                                ['default', 'Open dashboard', 'dash', 'Open dashboard'],
+                                                ['default', 'Open Agent Tray', 'dash', 'Open Agent Tray'],
                                                 hints, -1))
         print(time.strftime('%H:%M:%S'), 'popup:', title, '|', body, file=sys.stderr, flush=True)
         self.proxy.call('Notify', args, Gio.DBusCallFlags.NONE, -1, None, self._sent, key)
@@ -1203,7 +1496,7 @@ ICON_FRAMES = icon_frames()
 STATUS = {'busy': ('#4CAF50', '●', '🟢'), 'idle': ('#E0A030', '●', '🟡'), 'waiting': ('#FBBF24', '⏳', '⏳'),
           'ended': ('#888888', '○', '⚪')}
 CSS = b"""
-window.dash, window.dash viewport, .content { background-color: #000000; color: #F2F2F2; }
+window.dash, window.dash viewport, window.dash list { background-color: #000000; color: #F2F2F2; }
 window.dash headerbar { background-image: none; background-color: #0A0A0A; color: #F2F2F2;
     border-bottom: 1px solid #1C1C1C; box-shadow: none; }
 window.dash headerbar button.titlebutton { color: #D4D4D4; border-radius: 999px; min-width: 24px; min-height: 24px;
@@ -1211,18 +1504,14 @@ window.dash headerbar button.titlebutton { color: #D4D4D4; border-radius: 999px;
 window.dash headerbar button.titlebutton:hover { background-color: #2A2A2A; color: #FFFFFF; }
 window.dash headerbar button.titlebutton.close { background-color: #E0784F; color: #FFFFFF; }
 window.dash headerbar button.titlebutton.close:hover { background-color: #F08A60; }
-.banner { background-image: linear-gradient(135deg, #E8855A, #B0432A); border-radius: 16px;
-    padding: 16px 16px 14px 16px; color: #FFFFFF; box-shadow: 0 6px 22px rgba(224, 120, 79, 0.28); }
-.kicker { font-size: 8.5pt; font-weight: 700; letter-spacing: 1px; color: rgba(255, 255, 255, 0.85); }
-.hero { font-size: 17pt; font-weight: 800; }
-.tile { background-color: rgba(0, 0, 0, 0.20); border-radius: 12px; padding: 8px 10px; }
-.tile-val { font-size: 15pt; font-weight: 800; }
-.tile-key { font-size: 8.5pt; color: rgba(255, 255, 255, 0.85); }
 .section { font-size: 10.5pt; font-weight: 700; color: #F2F2F2; }
 .count { background-color: #2A160E; color: #F0916A; border-radius: 999px; padding: 0 8px;
     font-size: 8.5pt; font-weight: 700; }
 .card { background-color: #0F0F0F; border: 1px solid #222222; border-left: 4px solid #3A3A3A;
-    border-radius: 14px; padding: 12px 14px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.6); }
+    border-radius: 12px; padding: 9px 10px; font-size: 9.5pt; }
+.card .name { font-size: 10.5pt; }
+.card progressbar, .card progressbar trough, .card progressbar progress { min-width: 0; }
+.card button.icon { padding: 2px 4px; }
 .card.claude { border-left-color: #E8835C; background-color: #140E0B; }
 .card.codex { border-left-color: #10A37F; background-color: #09130F; }
 .card.ended { border-left-color: #3A3A3A; }
@@ -1235,10 +1524,6 @@ window.dash headerbar button.titlebutton.close:hover { background-color: #F08A60
 .filter button:checked { background-color: #F2F2F2; color: #000000; }
 .filter button.claude:checked { background-color: #E8835C; color: #FFFFFF; }
 .filter button.codex:checked { background-color: #10A37F; color: #FFFFFF; }
-.group { font-size: 11pt; font-weight: 800; }
-.group.claude { color: #F0916A; }
-.group.codex { color: #2FD9A0; }
-.group-note { font-size: 9pt; color: #8FD9C2; }
 .name { font-size: 12pt; font-weight: 700; color: #F2F2F2; }
 .muted { color: #A3A3A3; }
 .faint { color: #6E6E6E; font-size: 9pt; }
@@ -1250,18 +1535,13 @@ window.dash headerbar button.titlebutton.close:hover { background-color: #F08A60
 .agent { border-radius: 6px; padding: 1px 7px; font-size: 8pt; font-weight: 700; }
 .agent.claude { background-color: #2A160E; color: #F0916A; }
 .agent.codex { background-color: #0B2A24; color: #34D8B0; }
-.limits { font-size: 9pt; color: rgba(255, 255, 255, 0.92); }
 .chip { background-color: #1A1A1A; color: #D4D4D4; border: 1px solid #2A2A2A; border-radius: 6px;
     padding: 1px 8px; font-size: 8.5pt; font-weight: 600; font-family: monospace; }
-.pct { font-size: 13pt; font-weight: 800; color: #F2F2F2; }
 .card progressbar trough { min-height: 8px; border-radius: 4px; background-color: #1F1F1F; border: none; }
 .card progressbar progress { min-height: 8px; border-radius: 4px; border: none;
     background-image: linear-gradient(to right, #22A35A, #4ADE80); }
 .card progressbar.warn progress { background-image: linear-gradient(to right, #D99A12, #FBBF24); }
 .card progressbar.crit progress { background-image: linear-gradient(to right, #C8372D, #F87171); }
-.stat { background-color: #070707; border: 1px solid #1F1F1F; border-radius: 10px; padding: 6px 8px; }
-.stat-val { font-weight: 700; color: #F2F2F2; }
-.stat-key { color: #6E6E6E; font-size: 8pt; }
 button.primary { background-image: none; background-color: #E0784F; color: #FFFFFF; border: none;
     border-radius: 999px; padding: 4px 16px; font-weight: 700; box-shadow: 0 2px 10px rgba(224, 120, 79, 0.35); }
 button.primary:hover { background-color: #F08A60; }
@@ -1272,7 +1552,24 @@ button.icon { background-image: none; background-color: transparent; border: non
     border-radius: 999px; padding: 4px 6px; color: #A3A3A3; }
 button.icon:hover { background-color: #1F1F1F; color: #FFFFFF; }
 button.icon.danger:hover { background-color: #3A1414; color: #F87171; }
+button.icon.close { color: #F87171; border: 1px solid #F87171; border-radius: 50%;
+    padding: 1px; min-width: 16px; min-height: 16px; margin: 4px; }
+button.icon.close:hover { background-color: #E5484D; border-color: #E5484D; color: #FFFFFF; }
 .empty { background-color: #0A0A0A; border: 1px dashed #2A2A2A; border-radius: 14px; padding: 18px; color: #A3A3A3; }
+.side { border-right: 1px solid #1C1C1C; }
+window.dash list row { border-radius: 10px; padding: 7px 8px; }
+window.dash list row:hover { background-color: #141414; }
+.side-name { font-weight: 700; color: #F2F2F2; }
+.tabbox { background-color: #0F0F0F; border: 1px solid #222222; border-radius: 9px; padding: 0 2px 0 0; }
+button.tab { background-image: none; background-color: transparent; border: none; box-shadow: none;
+    padding: 4px 10px; color: #8A8A8A; }
+button.tab.shown { color: #F2F2F2; }
+button.tab.focused { color: #FFFFFF; font-weight: 700; box-shadow: inset 0 -2px #E0784F; }
+.tabbox:hover { background-color: #161616; }
+.panehead { background-color: #0F0F0F; border-bottom: 1px solid #1C1C1C; }
+.panehead button.tab { padding: 2px 8px; }
+window.dash paned > separator { background-color: #1C1C1C; }
+button.primary.compact { padding: 2px 12px; }
 """
 
 
@@ -1314,11 +1611,14 @@ def agent_label(r):
 TERMINAL = shutil.which('gnome-terminal') or 'x-terminal-emulator'
 
 
-def resume_cmd(r, fork=False):
-    sid = shlex.quote(r['sid'])
+def resume_argv(r, fork=False):
     if r['agent'] == 'codex':
-        return f'{shlex.quote(CODEX_BIN)} {"fork" if fork else "resume"} {sid}'
-    return f'{shlex.quote(CLAUDE_BIN)} --resume {sid}' + (' --fork-session' if fork else '')
+        return [CODEX_BIN, 'fork' if fork else 'resume', r['sid']]
+    return [CLAUDE_BIN, '--resume', r['sid']] + (['--fork-session'] if fork else [])
+
+
+def resume_cmd(r, fork=False):
+    return shlex.join(resume_argv(r, fork))
 
 
 def open_chatgpt(*_):
@@ -1375,6 +1675,11 @@ def end_target(r):
         return pid, start, f'the claude process (PID {pid})'
     if r['where'] == 'ChatGPT app':
         return 'Threads inside the ChatGPT app share one process; stop it in the ChatGPT app.'
+    pid, start = r.get('tmux_pid'), r.get('tmux_start')   # runs in our tmux: exactly this codex process
+    if pid:
+        if not start or _proc_start(pid) != start or 'codex' not in ' '.join(_argv(pid)).lower():
+            return 'This session has already ended.'
+        return pid, start, f'the codex process (PID {pid})'
     pids = []
     for name in os.listdir('/proc'):
         if not name.isdigit():
@@ -1459,16 +1764,18 @@ def _set(widget, markup):
 
 def _icon_btn(icon, tip, cb):
     b = _cls(Gtk.Button.new_from_icon_name(icon, Gtk.IconSize.BUTTON), 'icon')
+    b.set_focus_on_click(False)          # a click doesn't take keyboard focus from the terminal
     b.set_tooltip_text(tip)
     b.connect('clicked', cb)
     return b
 
 
 class Card(Gtk.Box):
-    def __init__(self, on_end=None):
-        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+    def __init__(self, on_end, on_open):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         _cls(self, 'card')
         self.row = self._state = None
+        self.on_open = on_open
         E = Pango.EllipsizeMode
         self.name = _lbl('name', ellipsize=E.END)
         self.title = _lbl('muted', ellipsize=E.END, no_show_all=True)
@@ -1476,45 +1783,38 @@ class Card(Gtk.Box):
         self.pill = _lbl('pill', valign=Gtk.Align.START)
         names = _box(self.name, self.title, self.folder, vertical=True, spacing=1)
         self.logo = Gtk.Image(valign=Gtk.Align.START, margin_top=2)
-        top = Gtk.Box(spacing=10)
+        top = Gtk.Box(spacing=8)
         top.pack_start(self.logo, False, False, 0)
         top.pack_start(names, True, True, 0)
         top.pack_end(self.pill, False, False, 0)
 
         self.agent = _lbl('agent')
-        self.chip = _lbl('chip')
+        self.chip = _lbl('chip', ellipsize=E.END)
         self.also = _lbl('faint', ellipsize=E.END, no_show_all=True)
-        models = _box(self.agent, self.chip, self.also, spacing=8)
+        models = Gtk.Box(spacing=6)
+        models.pack_start(self.agent, False, False, 0)
+        models.pack_start(self.chip, False, True, 0)     # may shrink: long model names end in "…"
+        models.pack_start(self.also, False, True, 0)
         self._agent = None
 
-        self.bar = Gtk.ProgressBar(valign=Gtk.Align.CENTER, hexpand=True)
-        self.pct = _lbl('pct')
-        ctx = Gtk.Box(spacing=10)
-        ctx.pack_start(self.bar, True, True, 0)
-        ctx.pack_end(self.pct, False, False, 0)
-        self.ctx_note = _lbl('faint')
-
-        stats = Gtk.Box(spacing=6, homogeneous=True)
-        self.stats = []
-        for key in ('Input', 'Output', 'Cache read', 'Cache write'):
-            val = _lbl('stat-val')
-            stats.pack_start(_cls(_box(val, _lbl('stat-key', label=key), vertical=True), 'stat'), True, True, 0)
-            self.stats.append(val)
-
-        self.time = _lbl('muted', wrap=True)
-        self.open_btn = _cls(Gtk.Button(label='Open session'), 'primary')
+        # Narrow sidebar card: nothing in it may need more width than the sidebar has (see Workspace).
+        self.bar = Gtk.ProgressBar(hexpand=True)
+        self.pct = _lbl('muted', ellipsize=E.END)
+        self.tok = (_lbl('faint', ellipsize=E.END), _lbl('faint', ellipsize=E.END))
+        self.time = (_lbl('muted', ellipsize=E.END), _lbl('muted', ellipsize=E.END))
+        self.open_btn = _cls(Gtk.Button(label='Resume'), 'primary', 'compact')
         self.open_btn.connect('clicked', self._resume)
         self.gpt_btn = _icon_btn('go-jump-symbolic', 'Open the ChatGPT app', open_chatgpt)
         self.gpt_btn.set_no_show_all(True)
+        self.copy_btn = _icon_btn('edit-copy-symbolic', 'Copy resume command', self._copy)
         actions = _box(self.open_btn, self.gpt_btn,
-                       _icon_btn('folder-open-symbolic', 'Open project folder', self._open),
-                       _icon_btn('edit-copy-symbolic', 'Copy resume command', self._copy), spacing=4)
+                       _icon_btn('folder-open-symbolic', 'Open project folder', self._open), self.copy_btn, spacing=4)
         # Packed at the far end, away from the other buttons, so it isn't hit by accident.
         self.end_btn = _cls(_icon_btn('process-stop-symbolic', 'End session…',
                                       lambda _b: self.row and on_end and on_end(self.row)), 'danger')
         self.end_btn.set_no_show_all(True)
         actions.pack_end(self.end_btn, False, False, 0)
-        for w in (top, models, ctx, self.ctx_note, stats, self.time, actions):
+        for w in (top, models, self.bar, self.pct, *self.tok, *self.time, actions):
             self.pack_start(w, False, False, 0)
         self.show_all()
 
@@ -1542,9 +1842,12 @@ class Card(Gtk.Box):
         _set(self.name, esc(r['name']))
         _set(self.title, esc(r['title']))
         self.title.set_visible(bool(r['title']))
-        _set(self.folder, esc(r['cwd'].replace(HOME, '~', 1))
-             + ((f'  ·  PID {r["pid"]}, open in {r["where"]}' if r['pid'] else f'  ·  open in {r["where"]}')
-                + ('  ·  status estimated' if r.get('estimated') else '') if live else ''))
+        _set(self.folder, esc(r['cwd'].replace(HOME, '~', 1)))
+        where = ((f'PID {r["pid"]}, ' if r['pid'] else '') + f'open in {"this window" if r.get("tmux") else r["where"]}'
+                 + (' · status estimated' if r.get('estimated') else '')) if live else 'ended'
+        tip = f'{r["cwd"]}\n{where}'
+        if self.folder.get_tooltip_text() != tip:    # the narrow card keeps PID and location in the tooltip
+            self.folder.set_tooltip_text(tip)
         _set(self.pill, f'{STATUS[st][1]} {esc(r["status"])}')
 
         cur = r['model']
@@ -1558,38 +1861,46 @@ class Card(Gtk.Box):
         bc = self.bar.get_style_context()
         for cls, on in (('warn', 0.7 <= frac < 0.9), ('crit', frac >= 0.9)):
             (bc.add_class if on else bc.remove_class)(cls)
-        _set(self.pct, f'{1 - frac:.0%} <span size="small" weight="normal" foreground="#6E6E6E">left</span>')
-        _set(self.ctx_note, f'{fmt_tok(r["ctx"])} of {fmt_tok(r["window"])} context used')
-        for lb, v in zip(self.stats, r['tok']):
-            _set(lb, fmt_tok(v))
+        _set(self.pct, f'<b>{1 - frac:.0%}</b> context left · {fmt_tok(r["ctx"])} of {fmt_tok(r["window"])}')
+        i, o, c_r, c_w = (fmt_tok(v) for v in r['tok'])
+        _set(self.tok[0], f'Input {i} · Output {o}')
+        _set(self.tok[1], f'Cache read {c_r} · write {c_w}')
 
-        if live:
-            parts = [f'Running <b>{fmt_dur(now - r["started"]) if r["started"] else "?"}</b>',
-                     f'Active <b>{fmt_dur(r["active"])}</b>']
-            if r['last']:
-                parts.append(f'Last message {fmt_dur(now - r["last"])} ago')
-        else:
-            parts = [f'Active <b>{fmt_dur(r["active"])}</b>']
-            if r['last']:
-                parts.append(f'Last used {fmt_dur(now - r["last"])} ago')
+        # Two fixed lines (ellipsized), so the card's height doesn't change as the numbers grow.
+        first = ([f'Running <b>{fmt_dur(now - r["started"]) if r["started"] else "?"}</b>'] if live else []) \
+            + [f'Active <b>{fmt_dur(r["active"])}</b>']
+        second = [f'{"Last message" if live else "Last used"} {fmt_dur(now - r["last"])} ago'] if r['last'] else []
         if r['api_ms']:
-            parts.append(f'API {fmt_dur(r["api_ms"] / 1000)}')
+            second.append(f'API {fmt_dur(r["api_ms"] / 1000)}')
         if r['cost']:
-            parts.append(f'<b>${r["cost"]:.2f}</b>')
-        _set(self.time, f'<small>{"  ·  ".join(parts)}</small>')
+            first.append(f'<b>${r["cost"]:.2f}</b>')
+        _set(self.time[0], f'<small>{" · ".join(first)}</small>')
+        _set(self.time[1], f'<small>{" · ".join(second)}</small>')
 
         self.end_btn.set_visible(live)
-        self.end_btn.set_tooltip_text('Stop it in the ChatGPT app' if r['where'] == 'ChatGPT app' else 'End session…')
-        label = 'Open copy' if live else 'Open session'
+        # Not for a session already on screen here, nor a ChatGPT-app thread (↗ opens the app).
+        self.open_btn.set_visible(not r.get('tmux') and not (live and r['where'] == 'ChatGPT app'))
+        tip = 'Stop it in the ChatGPT app' if r['where'] == 'ChatGPT app' else 'End session…'
+        if self.end_btn.get_tooltip_text() != tip:
+            self.end_btn.set_tooltip_text(tip)
+        # No session id yet (no transcript): there is nothing to resume.
+        can = bool(r['sid'])
+        self.open_btn.set_sensitive(can)
+        self.copy_btn.set_sensitive(can)
+        label = 'Open copy' if live else 'Resume'
         if self.open_btn.get_label() != label:
             self.open_btn.set_label(label)
-            self.open_btn.set_tooltip_text(
-                'Already running elsewhere: opens a forked copy with the full history in a new terminal'
-                if live else 'Resume this session in a new terminal')
+        none = 'Session id not known yet: nothing to resume'
+        for btn, tip in ((self.open_btn, none if not can else
+                          'Already running in another terminal: opens a forked copy with the full history in a new tab'
+                          if live else 'Resume this session in a new tab'),
+                         (self.copy_btn, 'Copy resume command' if can else none)):
+            if btn.get_tooltip_text() != tip:        # don't re-set a tooltip that may be showing
+                btn.set_tooltip_text(tip)
 
     def _resume(self, _b):
         if self.row:
-            launch_session(self.row, fork=self.row['status'] != 'ended')
+            self.on_open(self.row, fork=True)
 
     def _open(self, _b):
         if self.row:
@@ -1638,154 +1949,602 @@ def _section(title):
     return _box(_lbl('section', label=title), count, spacing=8), count
 
 
-class Dashboard(Gtk.Window):
-    def __init__(self, on_refresh, on_end=None):
-        super().__init__(title='Agent Tray')
-        self.on_end = on_end
-        _cls(self, 'dash')
-        self.set_default_size(540, 760)
-        self.connect('delete-event', lambda w, _e: w.hide() or True)   # closing only hides
-        self.connect('key-press-event', self._on_key)
-        hb = Gtk.HeaderBar(title='Agent Tray', subtitle='Claude Code · ChatGPT · live',
-                           show_close_button=True)
-        hb.pack_end(_icon_btn('view-refresh-symbolic', 'Refresh now', lambda *_: on_refresh()))
-        hb.show_all()                    # titlebar isn't covered by the content's show_all()
-        self.set_titlebar(hb)
+SIDEBAR_W = 300
+HAVE_TERMS = bool(Vte and TMUX)     # embedded terminals need Vte and tmux; otherwise sessions open in gnome-terminal
+TERM_FG, TERM_BG = '#E6E6E6', '#0B0B0B'
 
-        tiles = Gtk.Box(spacing=8, homogeneous=True)
-        self.tiles = {}
-        for key, name in (('running', 'Running'), ('busy', 'Busy'), ('today', 'Today tokens'),
-                          ('cache', 'Cache reads')):
-            val = _lbl('tile-val')
-            tiles.pack_start(_cls(_box(val, _lbl('tile-key', label=name), vertical=True), 'tile'), True, True, 0)
-            self.tiles[key] = val
-        banner = _cls(_box(_lbl('kicker', label='AGENT TRAY'), _lbl('hero', label='Your AI sessions'),
-                           vertical=True, spacing=2), 'banner')
-        banner.pack_start(tiles, False, False, 10)
 
-        # Segmented filter: All / Claude Code / ChatGPT; it only hides cards, nothing is re-read.
-        self.filter, self._snap = _load_pref('filter', 'all'), None
-        switch = _cls(Gtk.Box(halign=Gtk.Align.START), 'filter')
-        self.filter_btns, group = {}, None
-        for key in ('all', *AGENTS):
-            b = Gtk.RadioButton.new_from_widget(group)
-            group = group or b
-            b.set_mode(False)            # draw as a toggle button, not a radio dot
-            _cls(b, key)
-            b.set_tooltip_text(f'Show {"all sessions" if key == "all" else AGENTS[key][0] + " only"} '
-                               f'(key {1 + ("all", *AGENTS).index(key)})')
-            b.connect('toggled', self._on_filter, key)
-            switch.pack_start(b, False, False, 0)
-            self.filter_btns[key] = b
-        self.filter_btns.get(self.filter, self.filter_btns['all']).set_active(True)
+def place_slot(shown, focused, name):
+    """Split slots after showing `name`: unchanged if on screen, else an empty slot, else the focused one."""
+    if name in shown:
+        return list(shown)
+    out = list(shown)
+    i = out.index(None) if None in out else out.index(focused) if focused in out else 0
+    out[i] = name
+    return out
 
-        live_head, self.live_count = _section('Running')
-        self.live_box = _box(vertical=True, spacing=14)
-        self.groups = {}
-        for agent, (title, _dot) in AGENTS.items():
-            count = _lbl('count', valign=Gtk.Align.CENTER)
-            head = _box(Gtk.Image.new_from_pixbuf(agent_logo(agent)), _lbl('group', agent, label=title), count, spacing=8)
-            note = _lbl('group-note', wrap=True, no_show_all=True)
-            box = _box(vertical=True, spacing=10)
-            group = _box(head, note, box, vertical=True, spacing=8, no_show_all=True)
-            head.show_all()
-            box.show()
-            self.live_box.pack_start(group, False, False, 0)
-            self.groups[agent] = (group, count, note, box)
-        self.limits = self.groups['codex'][2]
-        self.empty = _lbl('empty', wrap=True, label='No running sessions. Start claude or codex in a terminal, '
-                                                    'or open a thread in the ChatGPT app.')
-        ended_head, self.ended_count = _section('Recently ended')
-        self.ended_box = _box(vertical=True, spacing=10, margin_top=10)
-        exp = Gtk.Expander(expanded=True)
-        exp.set_label_widget(ended_head)
-        exp.add(self.ended_box)
-        note = _lbl('faint', wrap=True, label='Claude plan limits (5-hour / weekly) are not stored locally; '
-                                              'run /usage inside Claude Code. ChatGPT limits are shown in its section.')
-        root = _cls(_box(banner, switch, live_head, self.empty, self.live_box, exp, note,
-                         vertical=True, spacing=12, margin=16), 'content')
-        sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
-        sw.add(root)
-        self.add(sw)
-        self.cards = {self.ended_box: {}, **{g[3]: {} for g in self.groups.values()}}
-        self._seeded = set()             # boxes filled once; later cards slide in
-        sw.show_all()
 
-    def _on_key(self, _w, e):
-        if e.keyval == Gdk.KEY_Escape:
-            self.hide()
+def fit_slots(shown, n, names, focused=None):
+    """`n` split slots: shown sessions stay where they are (the focused one is kept first when slots shrink);
+    empty slots get open tabs that aren't on screen."""
+    live = [x if x in names else None for x in shown]
+    if n < len(live):
+        live = [x for x in dict.fromkeys([focused] + live) if x in names][:n]
+    out = live + [None] * (n - len(live))
+    spare = iter([x for x in names if x not in out])
+    return [x or next(spare, None) for x in out]
+
+
+class Term:
+    """An open tab: one tmux session shown by one Vte (a tmux client). The Vte moves between split slots."""
+
+    def __init__(self, ws, name, cwd=''):
+        self.ws, self.name = ws, name
+        self.row = self.sid = None
+        self.dead = False
+        self.resumed = 0.0               # snapshots older than a Resume still show the pane dead; ignore those
+        self.title = os.path.basename(cwd.rstrip('/')) or name
+        v = self.vte = Vte.Terminal(hexpand=True, vexpand=True)
+        v.set_font(Pango.FontDescription('Monospace 11'))
+        v.set_scrollback_lines(0)            # tmux keeps the history; the mouse wheel scrolls it
+        v.set_mouse_autohide(True)
+        fg, bg = Gdk.RGBA(), Gdk.RGBA()
+        fg.parse(TERM_FG)
+        bg.parse(TERM_BG)
+        v.set_colors(fg, bg, None)
+        v.connect('key-press-event', self._on_key)
+        v.connect('focus-in-event', lambda *_: ws.focus(self) or False)
+        v.connect('child-exited', lambda *_: ws.close_tab(self, kill=False))   # its tmux session is gone
+        env = [f'{k}={val}' for k, val in os.environ.items() if k not in ('TMUX', 'TMUX_PANE')]
+        v.spawn_async(Vte.PtyFlags.DEFAULT, HOME,
+                      [TMUX, '-L', TMUX_SOCK, '-f', TMUX_CONF, 'attach-session', '-t', tmux_target(name)],
+                      env, GLib.SpawnFlags.DEFAULT, None, None, -1, None, self._spawned)
+        self.bar = Gtk.InfoBar(message_type=Gtk.MessageType.WARNING, no_show_all=True)
+        self.bar_text = Gtk.Label(label='This session has ended.', xalign=0)
+        self.bar_text.show()
+        self.bar.get_content_area().add(self.bar_text)
+        self.resume_btn = self.bar.add_button('Resume', 1)
+        self.bar.add_button('Close tab', 2)
+        self.bar.connect('response', lambda _b, rid: self.resume() if rid == 1 else ws.close_tab(self))
+        self.label, self.btn, self.tab = self._title(max_width_chars=24)
+        _cls(self.tab, 'tabbox')
+        # Split views: the same name and × above the pane itself (shown by Workspace._layout).
+        self.hlabel, self.hbtn, self.head = self._title(xalign=0)
+        _cls(self.head, 'panehead')
+        self.box = _box(self.head, self.bar, vertical=True)
+        self.box.pack_start(v, True, True, 0)
+        self.refresh()
+
+    def _title(self, **label_kw):
+        """Name button (shows and focuses this session) and × (asks: end or keep running), in a box."""
+        label = Gtk.Label(ellipsize=Pango.EllipsizeMode.END, **label_kw)
+        btn = _cls(Gtk.Button(relief=Gtk.ReliefStyle.NONE, focus_on_click=False), 'tab')
+        btn.add(label)
+        btn.connect('clicked', lambda _b: self.ws.show_session(self.name))
+        close = _cls(_icon_btn('window-close-symbolic', 'Close: end the session or keep it running',
+                               lambda _b: self.ws.ask_close(self)), 'close')
+        close.set_valign(Gtk.Align.CENTER)       # not stretched to the row height, so the ring stays a circle
+        box = Gtk.Box()
+        box.pack_start(btn, False, True, 0)       # may shrink (name ellipsizes); × stays right after it
+        box.pack_start(close, False, False, 0)
+        return label, btn, box
+
+    def _spawned(self, _v, pid, err, *_):
+        if err:
+            print('could not attach to', self.name, err, file=sys.stderr)
+
+    def _on_key(self, v, e):
+        mods = e.state & Gtk.accelerator_get_default_mod_mask()
+        key = Gdk.keyval_to_lower(e.keyval)
+        if mods == Gdk.ModifierType.SHIFT_MASK and key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            v.feed_child(b'\x1b\r')          # Shift+Enter: new line in Claude Code / Codex (same as Alt+Enter)
             return True
-        keys = {Gdk.KEY_1: 'all', Gdk.KEY_2: 'claude', Gdk.KEY_3: 'codex'}
-        if e.keyval in keys:
-            self.filter_btns[keys[e.keyval]].set_active(True)
+        if mods == Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK:
+            if key == Gdk.KEY_c:
+                v.copy_clipboard_format(Vte.Format.TEXT)
+            elif key == Gdk.KEY_v:
+                v.paste_clipboard()
+            elif key == Gdk.KEY_w:
+                self.ws.ask_close(self)
+            else:
+                return False
             return True
         return False
 
-    def _on_filter(self, btn, key):
-        if not btn.get_active() or key == self.filter:   # 'toggled' also fires on the button being released
-            return
-        self.filter = key
-        _save_pref('filter', key)
-        if self._snap:
-            self.update(self._snap, time.time())
+    def set_dead(self, dead):
+        if dead != self.dead:
+            self.dead = dead
+            self.bar.set_visible(dead)
+        self.resume_btn.set_sensitive(bool(self.sid))
+        tip = None if self.sid else 'Session id not known (it ended before its first message): nothing to resume'
+        if self.resume_btn.get_tooltip_text() != tip:
+            self.resume_btn.set_tooltip_text(tip)
 
-    def _shown(self, r):
-        return self.filter in ('all', r['agent'])
+    def resume(self):
+        agent = (self.row or {}).get('agent') or self.ws.pane(self.name).get('agent') or 'claude'
+        if not self.sid:
+            return
+        other = self.ws.running(self.sid, self)
+        if other and other != 'elsewhere':   # already running in one of our tmux sessions: go there instead
+            self.ws._add_tab(other)
+            self.ws.show_session(other)
+            return
+        # Codex's "still open" is partly a guess (recent activity), so ask instead of refusing.
+        if other and not self.ws.app._ask(
+                'This session may still be running elsewhere',
+                'It looks open in another terminal or app. Two copies writing one conversation can mix it up. '
+                'Resume it here anyway?', 'Resume here'):
+            return
+        if tmux_resume(self.name, resume_argv({'agent': agent, 'sid': self.sid})) or not tmux_dead(self.name):
+            self.resumed = time.time()       # restarted now, or it was already running again
+            self.set_dead(False)
+            self.vte.grab_focus()
+            self.ws.app.monitor.poke()
+
+    def refresh(self):
+        r = self.row
+        st = 'ended' if self.dead else r['status'] if r and r['status'] in STATUS else 'idle'
+        text = f'<span foreground="{STATUS[st][0]}">●</span>  {esc(r["name"] if r else self.title)}'
+        _set(self.label, text)
+        _set(self.hlabel, text)
+
+
+class Workspace(Gtk.Window):
+    """Main window: session list on the left, open sessions as tabs, shown one, side by side or 2×2."""
+
+    def __init__(self, app):
+        super().__init__(title='Agent Tray')
+        self.app = app
+        _cls(self, 'dash')
+        self.set_default_size(1280, 820)
+        self.connect('delete-event', lambda w, _e: w.hide() or True)   # closing only hides; sessions keep running
+        self.connect('key-press-event', self._on_key)
+        self.terms = {}                  # tmux session name -> Term, in tab order
+        self.mode = _load_pref('split', 1)
+        self.mode = self.mode if self.mode in (1, 2, 4) else 1
+        self.shown = [None] * self.mode  # split slot -> session name
+        self.focused = None              # session of the terminal that last had keyboard focus
+        self.preview = None              # key of a session running in another terminal, shown in the card
+        self.forks = {}                  # row key -> tmux session of its copy here, so it's forked only once
+        self.space = _load_pref('space', 'claude')
+        self.space = self.space if self.space in AGENTS else 'claude'
+        self.snap, self._side_sig = None, {}
+        self._seen = set()               # tmux sessions already given a tab (or closed by the user) in this run
+        self._side_keys = {}
+
+        hb = Gtk.HeaderBar(title='Agent Tray', subtitle='Claude Code · Codex sessions', show_close_button=True)
+        hb.pack_start(_icon_btn('view-refresh-symbolic', 'Refresh now', lambda *_: app.monitor.poke(force=True)))
+        group = None
+        for m, icon, tip in ((4, 'view-grid-symbolic', 'Four sessions in a grid'),
+                             (2, 'view-dual-symbolic', 'Two sessions side by side'),
+                             (1, 'view-paged-symbolic', 'One session')):
+            b = Gtk.RadioButton.new_from_widget(group)
+            group = group or b
+            b.set_mode(False)
+            b.set_image(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.BUTTON))
+            b.set_tooltip_text(tip)
+            b.set_active(m == self.mode)
+            b.connect('toggled', self._on_mode, m)
+            b.set_sensitive(HAVE_TERMS)
+            b.set_focus_on_click(False)
+            hb.pack_end(b)
+        self.details = Gtk.ToggleButton(image=Gtk.Image.new_from_icon_name('dialog-information-symbolic',
+                                                                           Gtk.IconSize.BUTTON),
+                                        active=_load_pref('details', True), tooltip_text='Show session details',
+                                        focus_on_click=False)
+        self.details.connect('toggled', lambda b: (_save_pref('details', b.get_active()), self._update_card()))
+        hb.pack_end(self.details)
+        hb.show_all()
+        self.set_titlebar(hb)
+
+        spaces = _cls(Gtk.Box(halign=Gtk.Align.START), 'filter')
+        self.space_btns, group = {}, None
+        for agent in AGENTS:
+            b = Gtk.RadioButton.new_from_widget(group)
+            group = group or b
+            b.set_mode(False)
+            _cls(b, agent)
+            b.set_active(agent == self.space)
+            b.connect('toggled', self._on_space, agent)
+            spaces.pack_start(b, False, False, 0)
+            self.space_btns[agent] = b
+        self.new_btn = _cls(Gtk.Button(label='+  New session'), 'primary')
+        self.new_btn.connect('clicked', self._new_session)
+        self.new_btn.set_visible(HAVE_TERMS)
+        self.new_btn.set_no_show_all(True)
+        live_head, self.live_count = _section('Running')
+        ended_head, self.ended_count = _section('Past sessions')
+        self.search = Gtk.SearchEntry(placeholder_text='Search sessions  (Ctrl+Shift+F)')
+        self.search.connect('search-changed', lambda _e: self._refilter(True))
+        self.search.connect('stop-search', lambda e: e.set_text(''))     # Esc clears
+        self.lists = {}
+        for kind in ('live', 'ended'):
+            lb = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+            lb.connect('row-activated', self._on_side, kind)
+            lb.set_filter_func(self._match)
+            self.lists[kind] = lb
+        self.empty = _lbl('faint', wrap=True, no_show_all=True)
+        self.no_match = _lbl('faint', label='No matching sessions.', no_show_all=True)
+        self.side_note = _lbl('faint', wrap=True)
+        top = _box(spaces, self.new_btn, self.search, vertical=True, spacing=10, margin=12)
+        top.set_margin_bottom(0)
+        side = _box(self.no_match, live_head, self.empty, self.lists['live'], ended_head,
+                    self.lists['ended'], self.side_note, vertical=True, spacing=10, margin=12)
+        side_sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        side_sw.add(side)
+
+        self.tabs = Gtk.Box(spacing=4)
+        tabs_sw = Gtk.ScrolledWindow(vscrollbar_policy=Gtk.PolicyType.NEVER)
+        tabs_sw.add(self.tabs)
+        self.card = Card(app._end_from_card, self.open_row)
+        self.card.set_no_show_all(True)
+        self.card.open_btn.set_focus_on_click(False)
+        self.card.set_margin_start(10)
+        self.card.set_margin_end(10)
+        self.card.set_margin_bottom(10)
+        # Fixed width: the card's lines ellipsize, so its contents can never widen the sidebar (and jiggle the terminals).
+        sidebar = _cls(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, width_request=SIDEBAR_W), 'side')
+        sidebar.pack_start(top, False, False, 0)
+        sidebar.pack_start(side_sw, True, True, 0)
+        sidebar.pack_end(self.card, False, False, 0)
+        self.area = Gtk.Box()
+        main = _box(tabs_sw, vertical=True, spacing=8, margin=10)
+        main.pack_start(self.area, True, True, 0)
+        paned = Gtk.Paned()
+        paned.pack1(sidebar, False, False)
+        paned.pack2(main, True, False)
+        self.add(paned)
+        paned.show_all()
+        self._layout()
+
+    # ---- sessions and tabs
+
+    def running(self, sid, skip=None):
+        # The tab (or 'elsewhere') where this session runs right now, or None.
+        if not sid:
+            return None
+        for t in self.terms.values():
+            if t is not skip and t.sid == sid and not t.dead:
+                return t.name
+        mine = skip.name if skip else None   # a stale snapshot may still show the skipped tab's own agent
+        r = next((r for r in (self.snap or {}).get('live', []) if sid and r['sid'] == sid and r.get('tmux') != mine), None)
+        return r and (r.get('tmux') or 'elsewhere')
+
+    def pane(self, name):
+        return ((self.snap or {}).get('tmux') or {}).get(name) or {}
+
+    def _rows(self):
+        return {r['key']: r for r in (self.snap['live'] + self.snap['ended'] if self.snap else [])}
+
+    def open_row(self, r, fork=False):
+        """Sidebar click, the card's open button or the tray menu: show this session in a tab."""
+        if not HAVE_TERMS:               # no embedded terminals: resume / fork in gnome-terminal, as before
+            if r['where'] == 'ChatGPT app' and r['status'] != 'ended':
+                open_chatgpt()
+            elif r['sid'] and (fork or r['status'] == 'ended'):
+                launch_session(r, fork=r['status'] != 'ended')
+            elif r['status'] != 'ended':
+                self.preview = r['key']
+                self._update_card()
+            return
+        if r.get('tmux') and r['tmux'] in self.terms:
+            self.show_session(r['tmux'])
+        elif r.get('tmux'):
+            self._add_tab(r['tmux'], r['cwd'])
+            self.show_session(r['tmux'])
+        elif r['status'] == 'ended':
+            # A tab already has it (just resumed, or ended): use that tab, never a second agent on one session.
+            t = next((t for t in self.terms.values() if t.sid and t.sid == r['sid']), None)
+            left = next((n for n, p in ((self.snap or {}).get('tmux') or {}).items()
+                         if p['dead'] and r['sid'] and p['sid'] == r['sid']), None)
+            if not t and left:           # its ended pane is still in tmux from a closed tab: reuse it
+                self._add_tab(left)
+                t = self.terms[left]
+                t.set_dead(True)             # a new Term starts alive; the snapshot says this pane is dead
+            if t:
+                self.show_session(t.name)
+                if t.dead:
+                    t.resume()
+            elif r['sid']:
+                self._start(r['agent'], r['cwd'], resume_argv(r), r['sid'])
+        elif r['where'] == 'ChatGPT app':
+            open_chatgpt()
+        elif self.forks.get(r['key']) in self.terms:
+            self.show_session(self.forks[r['key']])
+        elif fork:
+            self.preview = r['key']
+            self._fork_preview()
+        else:                            # running in another terminal: offer a copy here instead of forking at once
+            self.preview = r['key']
+            self._update_card()
+
+    def _fork_preview(self):
+        r = self._rows().get(self.preview)
+        self.preview = None
+        if r and r['sid']:
+            name = self._start(r['agent'], r['cwd'], resume_argv(r, fork=True))
+            if name:
+                self.forks[r['key']] = name
+        self._update_card()
+
+    def _start(self, agent, cwd, argv, sid=None):
+        name = tmux_new(agent, cwd, argv, sid)
+        if not name:
+            self.app._ask('Could not start the session', 'tmux did not start it. Is tmux installed? '
+                          'Running bash install.sh installs it.')
+            return None
+        self._add_tab(name, cwd)
+        if sid:
+            self.terms[name].sid = sid
+        self.show_session(name)
+        self.app.monitor.poke()
+        return name
+
+    def _new_session(self, _b):
+        agent = self.space
+        binary = CLAUDE_BIN if agent == 'claude' else CODEX_BIN
+        if not os.access(binary, os.X_OK):
+            self.app._ask(f'{AGENTS[agent][0]} is not installed', f'{binary} was not found.')
+            return
+        dlg = Gtk.FileChooserDialog(title=f'Folder for the new {AGENTS[agent][0]} session', transient_for=self,
+                                    action=Gtk.FileChooserAction.SELECT_FOLDER)
+        dlg.add_buttons('Cancel', Gtk.ResponseType.CANCEL, 'Start', Gtk.ResponseType.OK)
+        dlg.set_current_folder(_load_pref('last_cwd', HOME))
+        cwd = dlg.get_filename() if dlg.run() == Gtk.ResponseType.OK else None
+        dlg.destroy()
+        if cwd:
+            _save_pref('last_cwd', cwd)
+            self._start(agent, cwd, [binary])
+
+    def _add_tab(self, name, cwd=''):
+        if name in self.terms:
+            return
+        self._seen.add(name)
+        t = self.terms[name] = Term(self, name, cwd or self.pane(name).get('cwd') or '')
+        t.sid = self.pane(name).get('sid')
+        self.tabs.pack_start(t.tab, False, False, 0)
+        t.tab.show_all()
+        self._layout()
+
+    def show_session(self, name):
+        self.preview = None
+        if name not in self.shown:
+            self.shown = place_slot(self.shown, self.focused, name)
+            self._layout()
+        self.terms[name].vte.grab_focus()    # its focus-in makes it the focused session
+        self.focus(self.terms[name])
+
+    def focus(self, t):
+        if t.name != self.focused or self.preview:
+            self.focused, self.preview = t.name, None
+            self._tab_classes()
+            self._update_card()
+
+    def ask_close(self, t):
+        """Tab ×: an ended session just closes; a running one asks whether to end it or keep it in the background."""
+        if not tmux_dead(t.name):
+            r = t.row or {}
+            dlg = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
+                                    text=f'Close "{r.get("name") or t.title}"?',
+                                    secondary_text='End session stops the agent; the conversation is saved and can be '
+                                    'resumed later.' + (' It is working right now, so the current reply is cut off.'
+                                                        if r.get('status') == 'busy' else '')
+                                    + '\nKeep running hides the tab; the session stays in the sidebar and the top-bar menu.')
+            dlg.add_button('Cancel', Gtk.ResponseType.CANCEL)
+            dlg.add_button('Keep running', 1)
+            dlg.add_button('End session', 2).get_style_context().add_class('destructive-action')
+            dlg.set_default_response(Gtk.ResponseType.CANCEL)
+            choice = dlg.run()
+            dlg.destroy()
+            if self.terms.get(t.name) is not t:      # closed while the question was open (its tmux session went away)
+                return
+            if choice == 2:              # like closing a terminal window: tmux hangs up on the agent, which exits
+                tmux('kill-session', '-t', tmux_target(t.name))
+                self.app.monitor.poke()
+                GLib.timeout_add_seconds(2, lambda: self.app.monitor.poke() or False)   # Claude takes ~1.6 s to exit
+            elif choice != 1:
+                return
+        self.close_tab(t)
+
+    def close_tab(self, t, kill=True):
+        """Closing a tab detaches from its session, which keeps running; closing an ended one removes it."""
+        if self.terms.get(t.name) is not t:      # child-exited after the tab was already closed
+            return
+        del self.terms[t.name]
+        if kill and tmux_dead(t.name):   # only a session whose agent has exited is removed
+            tmux('kill-session', '-t', tmux_target(t.name))
+        t.tab.destroy()
+        t.box.destroy()                  # closes the pty, so its tmux client exits
+        if self.focused == t.name:
+            self.focused = next((n for n in self.shown if n in self.terms), None)
+        self._layout()
+        self._update_card()
+
+    def _on_mode(self, btn, m):
+        if btn.get_active() and m != self.mode:
+            self.mode = m
+            _save_pref('split', m)
+            self._layout()
+
+    def _layout(self):
+        # Every Term's box is detached first, so destroying the old split widgets never destroys a terminal.
+        had = self.terms.get(self.focused) if isinstance(self.get_focus(), Vte.Terminal) else None
+        self.shown = fit_slots(self.shown, self.mode, list(self.terms), self.focused)
+        for t in self.terms.values():
+            parent = t.box.get_parent()
+            if parent:
+                parent.remove(t.box)
+        for c in self.area.get_children():
+            c.destroy()
+        if not self.terms:
+            w = _lbl('empty', wrap=True, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER,
+                     label='No open sessions. Pick one on the left, or start a new one.' if HAVE_TERMS else
+                     'Embedded terminals need tmux and gir1.2-vte-2.91 (bash install.sh installs them). '
+                     'Until then, sessions open in a terminal window.')
+        else:
+            slots = [self.terms[n].box if n else
+                     _lbl('faint', label='Click a tab to show it here', halign=Gtk.Align.CENTER) for n in self.shown]
+            w = (slots[0] if self.mode == 1 else self._paned(Gtk.Orientation.HORIZONTAL, *slots) if self.mode == 2 else
+                 self._paned(Gtk.Orientation.VERTICAL, self._paned(Gtk.Orientation.HORIZONTAL, *slots[:2]),
+                             self._paned(Gtk.Orientation.HORIZONTAL, *slots[2:])))
+        self.area.pack_start(w, True, True, 0)
+        self.area.show_all()
+        for t in self.terms.values():            # title bar with × above each pane, only when several are on screen
+            t.head.set_visible(self.mode > 1)
+        if self.focused not in self.terms:       # until a terminal is clicked, the card follows the first one shown
+            self.focused = next((n for n in self.shown if n), None)
+        if had and had.name in self.shown:       # re-parenting drops focus; give it back so typing isn't lost
+            had.vte.grab_focus()
+        self._tab_classes()
+
+    @staticmethod
+    def _paned(orient, a, b):
+        p = Gtk.Paned(orientation=orient, wide_handle=True)
+        p.pack1(a, True, False)
+        p.pack2(b, True, False)
+
+        def halve(_p, alloc):            # fixed 50/50 start, so a bar appearing in one side doesn't move the split
+            size = alloc.width if orient == Gtk.Orientation.HORIZONTAL else alloc.height
+            if size > 100:               # skip the placeholder sizes before the window is laid out
+                p.disconnect(hid)
+                GLib.idle_add(p.set_position, size // 2)    # after this layout pass, or GTK drops the relayout
+        hid = p.connect('size-allocate', halve)
+        return p
+
+    def _tab_classes(self):
+        for name, t in self.terms.items():
+            for cls, on in (('shown', name in self.shown), ('focused', name == self.focused)):
+                for b in (t.btn, t.hbtn):
+                    (b.get_style_context().add_class if on else b.get_style_context().remove_class)(cls)
+
+    # ---- snapshot
 
     def update(self, snap, now):
-        self._snap = snap
-        live = snap['live']
-        io, cr = snap['today']
-        for key, v in (('running', str(len(live))), ('busy', str(sum(r['status'] == 'busy' for r in live))),
-                       ('today', fmt_tok(io)), ('cache', fmt_tok(cr))):
-            _set(self.tiles[key], v)
-        for key, b in self.filter_btns.items():
-            n = sum(key in ('all', r['agent']) for r in live)
-            label = f'All  {n}' if key == 'all' else f'{AGENTS[key][1]}  {AGENTS[key][0]}  {n}'
+        self.snap = snap
+        if HAVE_TERMS:                   # sessions left running by an earlier run, and any created since
+            for name in sorted((snap.get('tmux') or {}).keys() - self._seen, key=lambda n: (len(n), n)):
+                self._add_tab(name)
+        by_tmux = {r['tmux']: r for r in snap['live'] if r.get('tmux')}
+        for name, t in self.terms.items():
+            pane, r = self.pane(name), by_tmux.get(name)
+            if r:
+                t.row = r
+                if r['sid'] and r['sid'] != pane.get('sid'):    # kept in tmux, so Resume works after a restart
+                    tmux('set-option', '-t', tmux_target(name), '@sid', r['sid'])
+                    pane['sid'] = r['sid']
+            elif pane.get('dead') and snap.get('time', 0) > t.resumed and t.row and t.row['status'] != 'ended':
+                t.row = next((e for e in snap['ended'] if e['sid'] == t.row['sid']),
+                             dict(t.row, status='ended', tmux=None))
+            t.sid = (r and r['sid']) or t.sid or pane.get('sid')
+            t.set_dead(bool(pane.get('dead')) and snap.get('time', 0) > t.resumed)
+            t.refresh()
+        self._update_side(snap, now)
+        self._update_card(now)
+
+    def _update_card(self, now=None):
+        now = now or time.time()
+        rows = self._rows()
+        r = rows.get(self.preview)
+        if r is None or r.get('tmux') or r['status'] == 'ended':
+            self.preview, r = None, None
+        preview = r is not None          # the card's "Open copy" forks it into a tab
+        t = self.terms.get(self.focused)
+        if r is None and t:
+            r = t.row
+        if r:
+            self.card.set(r, now)
+        self.card.set_visible(bool(r) and (preview or self.details.get_active()))
+
+    def _line(self, r, now):
+        folder = os.path.basename(r['cwd'].rstrip('/')) or '~'
+        if r['status'] == 'ended':
+            sub = f'{folder} · {fmt_dur(now - r["last"])} ago' if r['last'] else folder
+        else:
+            where = ('open here' if r.get('tmux') else 'ChatGPT app' if r['where'] == 'ChatGPT app'
+                     else 'other terminal')
+            age = now - r['started'] if r['started'] else 0
+            sub = f'{folder} · {where}' + (f' · {fmt_dur(age)}' if age >= 60 else '')
+        return r['key'], r['status'], r['name'], sub
+
+    def _update_side(self, snap, now):
+        for agent, b in self.space_btns.items():
+            label = f'{AGENTS[agent][0]}  {sum(r["agent"] == agent for r in snap["live"])}'
             if b.get_label() != label:
                 b.set_label(label)
-        shown_live = [r for r in live if self._shown(r)]
-        _set(self.live_count, str(len(shown_live)))
-        _set(self.ended_count, str(sum(self._shown(r) for r in snap['ended'])))
-        self.empty.set_visible(not shown_live)
-        text = limits_text(snap.get('limits'))
-        _set(self.limits, f'<b>Plan usage</b> · {esc(text)}' if text else '')
-        self.limits.set_visible(bool(text))
-        for agent, (group, count, _note, box) in self.groups.items():
-            rows = [r for r in live if r['agent'] == agent]
-            _set(count, str(len(rows)))
-            group.set_visible(self.filter in ('all', agent) and (bool(rows) or (agent == 'codex' and bool(text))))
-            self._sync(box, rows, now)
-        self._sync(self.ended_box, snap['ended'], now)
-        cards = self.cards[self.ended_box]
-        for r in snap['ended']:
-            cards[r['sid']].get_parent().set_visible(self._shown(r))
+        lines = {kind: [self._line(r, now) for r in snap[kind] if r['agent'] == self.space]
+                 for kind in ('live', 'ended')}
+        _set(self.empty, f'No running {AGENTS[self.space][0]} sessions.')
+        io, cr = snap['today']
+        text = limits_text(snap.get('limits')) if self.space == 'codex' else ''
+        _set(self.side_note, f'Today {fmt_tok(io)} tokens · {fmt_tok(cr)} cached'
+             + (f'\nChatGPT plan: {esc(text)}' if text else ''))
+        self.new_btn.set_label(f'+  New {"Claude Code" if self.space == "claude" else "Codex"} session')
+        for kind, lb in self.lists.items():
+            sig = (self.space, lines[kind])
+            if sig != self._side_sig.get(kind):  # rebuild a list only when one of its lines changed (~70 ms at 200 rows)
+                self._side_sig[kind] = sig
+                self._fill_side(kind, lb, lines[kind])
+        self._refilter()
 
-    def _sync(self, box, rows, now):
-        # Reuse card widgets keyed by session id; only add/remove/reorder what changed.
-        cards = self.cards[box]
-        want = {r['sid'] for r in rows}
-        for sid in list(cards.keys() - want):
-            cards.pop(sid).get_parent().destroy()
-        slide = box in self._seeded
-        for i, r in enumerate(rows):
-            c = cards.get(r['sid'])
-            if c is None:
-                c = cards[r['sid']] = Card(self.on_end)
-                rev = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_DOWN,
-                                   transition_duration=280, reveal_child=not slide)
-                rev.add(c)
-                rev.show()
-                box.pack_start(rev, False, False, 0)
-                if slide:
-                    GLib.idle_add(rev.set_reveal_child, True)
-            box.reorder_child(c.get_parent(), i)
-            c.set(r, now)
-        self._seeded.add(box)
+    def _fill_side(self, kind, lb, lines):
+        for c in lb.get_children():
+            c.destroy()
+        self._side_keys[kind] = [key for key, *_ in lines]
+        for _key, st, name, sub in lines:
+            dot = Gtk.Label(valign=Gtk.Align.START, margin_top=1)
+            dot.set_markup(f'<span foreground="{STATUS.get(st, STATUS["idle"])[0]}">●</span>')
+            text = _box(_lbl('side-name', label=name, ellipsize=Pango.EllipsizeMode.END),
+                        _lbl('faint', label=sub, ellipsize=Pango.EllipsizeMode.END), vertical=True)
+            row = Gtk.ListBoxRow()
+            row.add(_box(dot, text, spacing=8))
+            row.set_tooltip_text(f'{name}\n{sub}')
+            lb.add(row)
+        lb.show_all()
+
+    def _match(self, row):
+        q = self.search.get_text().strip().lower()
+        name, _, sub = (row.get_tooltip_text() or '').partition('\n')    # sub = "folder · where · age"
+        return not q or q in f'{name}\n{sub.split(" · ")[0]}'.lower()
+
+    def _refilter(self, changed=False):
+        """Count what the search box matches; re-filter only when its text changed (new rows filter as added)."""
+        q = bool(self.search.get_text().strip())
+        seen = 0
+        for lb, count in ((self.lists['live'], self.live_count), (self.lists['ended'], self.ended_count)):
+            if changed:
+                lb.invalidate_filter()
+            n = sum(map(self._match, lb.get_children()))
+            seen += n
+            _set(count, str(n))
+        self.no_match.set_visible(q and not seen)
+        self.empty.set_visible(not q and not self.lists['live'].get_children())
+
+    def _on_key(self, _w, e):
+        # Ctrl+Shift+F, not Ctrl+F: the terminals need Ctrl+F (cursor forward in Claude Code and shells).
+        mods = e.state & Gtk.accelerator_get_default_mod_mask()
+        if mods == Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK and Gdk.keyval_to_lower(e.keyval) == Gdk.KEY_f:
+            self.search.grab_focus()
+            return True
+        return False
+
+    def _on_side(self, _lb, row, kind):
+        keys = self._side_keys.get(kind) or []
+        i = row.get_index()
+        r = self._rows().get(keys[i]) if 0 <= i < len(keys) else None
+        if r:
+            self.open_row(r)
+
+    def _on_space(self, btn, agent):
+        if btn.get_active() and agent != self.space:
+            self.space = agent
+            _save_pref('space', agent)
+            if self.snap:
+                self._update_side(self.snap, time.time())
 
 
 class App:
-    def __init__(self):
+    def __init__(self, gapp):
+        self.gapp = gapp
         self.snap = None
         self._menu_sig = None
         self._prev = None                # pid -> row from the previous snapshot
@@ -1805,10 +2564,11 @@ class App:
         self.anim = Animator(self.ind)
         self.notifier = Notifier(lambda: self.show_dashboard())
         self.monitor = Monitor(lambda snap: GLib.idle_add(self.render, snap))
-        self.win = Dashboard(lambda: self.monitor.poke(force=True), self._end_from_card)
+        self.win = Workspace(self)
+        gapp.add_window(self.win)        # window app_id = APP_ID, so the dock groups it under our icon
         self._gauges = {}                # (status, used/20) -> menu icon pixbuf
         self._logo = svg_pixbuf(ICON_FRAMES['idle'][0], 16)
-        self._build_menu({'live': [], 'ended': [], 'today': [0, 0], 'limits': None}, time.time())
+        self._build_menu({'live': [], 'ended': [], 'today': [0, 0], 'limits': None, 'tmux': {}}, time.time())
         try:
             os.makedirs(SESS_DIR, exist_ok=True)
             self.fmon = Gio.File.new_for_path(SESS_DIR).monitor_directory(Gio.FileMonitorFlags.NONE, None)
@@ -2001,18 +2761,19 @@ class App:
                     f'{ctx_bar(1 - used)}  {1 - used:.0%} context left',
                     f'⬆ {fmt_tok(i)} in  ·  ⬇ {fmt_tok(o)} out  ·  {fmt_tok(c_r)} cached',
                     f'⏱  running {dur} · active {fmt_dur(r["active"])}',
-                    f'📍  open in {r["where"]}' + (' · status estimated' if r.get('estimated') else '')),
+                    f'📍  open in {"Agent Tray" if r.get("tmux") else r["where"]}'
+                    + (' · status estimated' if r.get('estimated') else '')),
                     (agent, round(used * 20))))
             label = title.upper() + (f'  ·  {len(rows)} running' if rows else '') + (f'  ·  plan {lim} used' if lim else '')
             sections.append((agent, label, items))
         ended = [(f'{AGENTS[r["agent"]][1]}  {r["name"]} — {os.path.basename(r["cwd"]) or "~"}'
-                  + (f' · {fmt_dur(now - r["last"])} ago' if r['last'] else ''), r) for r in snap['ended']]
+                  + (f' · {fmt_dur(now - r["last"])} ago' if r['last'] else ''), r) for r in snap['ended'][:ENDED_SHOWN]]
         return header, sections, ended
 
     def _build_menu(self, snap, now):
         header, sections, ended = self._menu_model(snap, now)
-        sig = (header, tuple((a, lb, tuple((r['sid'], t, d, g) for r, t, d, g in items)) for a, lb, items in sections),
-               tuple((t, r['sid']) for t, r in ended))
+        sig = (header, tuple((a, lb, tuple((r['key'], r['sid'], r['cwd'], r['pid'], r.get('tmux'), t, d, g) for r, t, d, g in items)) for a, lb, items in sections),
+               tuple((t, r['key']) for t, r in ended))
         if sig == self._menu_sig:        # skip DBus menu churn when nothing changed
             return
         self._menu_sig = sig
@@ -2041,11 +2802,15 @@ class App:
                 for d in details:
                     add(d, self.show_dashboard, into=sub)
                 sub.append(Gtk.SeparatorMenuItem())
-                add('▶  Open copy in terminal', lambda _i, r=r: launch_session(r, fork=True), into=sub)
+                if r.get('tmux'):        # runs in the app window: bring its tab up
+                    add('🖥  Show in Agent Tray', lambda _i, r=r: self.show_row(r), into=sub)
+                elif r['sid']:           # no session id yet: nothing to resume
+                    add('▶  Open copy in terminal', lambda _i, r=r: launch_session(r, fork=True), into=sub)
                 if agent == 'codex' and CHATGPT_BIN:
                     add('💬  Open the ChatGPT app', open_chatgpt, into=sub)
                 add('📁  Open folder', lambda _i, r=r: open_folder(r), into=sub)
-                add('📋  Copy resume command', lambda _i, r=r: copy_resume(r), into=sub)
+                if r['sid']:
+                    add('📋  Copy resume command', lambda _i, r=r: copy_resume(r), into=sub)
                 sub.append(Gtk.SeparatorMenuItem())
                 if r['where'] == 'ChatGPT app':
                     add('⏹  Stop it in the ChatGPT app…', open_chatgpt, into=sub)
@@ -2059,15 +2824,15 @@ class App:
         if ended:
             sub = Gtk.Menu()
             for text, r in ended:
-                add(text, lambda _i, r=r: launch_session(r), into=sub)
+                add(text, lambda _i, r=r: self.show_row(r) if HAVE_TERMS else launch_session(r), into=sub)
             add('Resume a past session', icon='document-open-recent-symbolic').set_submenu(sub)
-        dash = add('Open dashboard…', self.show_dashboard, 'view-grid-symbolic')
+        dash = add('Open Agent Tray…', self.show_dashboard, 'view-grid-symbolic')
         add('Refresh', lambda *_: self.monitor.poke(force=True), 'view-refresh-symbolic')
         menu.append(Gtk.SeparatorMenuItem())
-        add('Quit', lambda *_: Gtk.main_quit(), 'application-exit-symbolic')
+        add('Quit', lambda *_: self.gapp.quit(), 'application-exit-symbolic')
         menu.show_all()
         self.ind.set_menu(menu)
-        self.ind.set_secondary_activate_target(dash)    # middle-click opens dashboard
+        self.ind.set_secondary_activate_target(dash)    # middle-click opens the window
 
     def _ask(self, title, body, action=None, destructive=False):
         dlg = Gtk.MessageDialog(message_type=Gtk.MessageType.WARNING if action else Gtk.MessageType.INFO,
@@ -2120,14 +2885,44 @@ class App:
     def show_dashboard(self, *_):
         if self.snap:
             self.win.update(self.snap, time.time())
-        self.win.present()
+        self.win.present_with_time(Gtk.get_current_event_time())   # the click's time lets Wayland raise it
+
+    def show_row(self, r):
+        self.show_dashboard()
+        self.win.open_row(r)
 
 
 def main():
-    App()
+    GLib.set_prgname(APP_ID)                 # X11 WM_CLASS matches the .desktop StartupWMClass
+    gapp = Gtk.Application(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+    for opt, text in (('background', 'Start with only the top-bar icon (used at login)'),
+                      ('foreground', 'Stay attached to the terminal')):
+        gapp.add_main_option(opt, 0, GLib.OptionFlags.NONE, GLib.OptionArg.NONE, text, None)
+    state = {}
+
+    def startup(a):                          # runs in the first (primary) instance only
+        if '--foreground' not in sys.argv:
+            _log_to_file()
+        try:
+            state['app'] = App(a)
+        except Exception:                    # never sit on the D-Bus name with no icon, swallowing launches
+            traceback.print_exc()
+            a.quit()
+            return
+        a.hold()                             # keep running with no window open
+
+    def command_line(_a, cl):                # every launch, including later ones handed over via D-Bus
+        if 'app' not in state:
+            return 1
+        if not cl.get_options_dict().contains('background'):
+            state['app'].show_dashboard()
+        return 0
+
+    gapp.connect('startup', startup)
+    gapp.connect('command-line', command_line)
     for sig in (signal.SIGINT, signal.SIGTERM):
-        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, Gtk.main_quit)
-    Gtk.main()
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, lambda: gapp.quit() or GLib.SOURCE_REMOVE)
+    sys.exit(gapp.run(sys.argv))
 
 
 if __name__ == '__main__':
