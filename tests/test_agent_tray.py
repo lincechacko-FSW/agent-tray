@@ -397,19 +397,48 @@ class WorkFolderTest(unittest.TestCase):
             self.assertEqual(at.git_root(os.path.join(d, 'wt')), os.path.join(d, 'wt'))
             self.assertIsNone(at.git_root(''))
 
-    def test_changes_target(self):
+    def test_session_repos(self):
         with tempfile.TemporaryDirectory() as d:
             d = os.path.realpath(d)
-            start, other, plain = (os.path.join(d, x) for x in ('start', 'other', 'plain'))
-            for repo in (start, other):
+            start, other, third, plain = (os.path.join(d, x) for x in ('start', 'other', 'third', 'plain'))
+            for repo in (start, other, third):
                 os.makedirs(os.path.join(repo, '.git'))
             os.makedirs(os.path.join(other, 'sub'))
             os.makedirs(plain)
-            self.assertEqual(at.changes_target(os.path.join(other, 'sub'), start), other)   # /add-dir repo wins
-            self.assertEqual(at.changes_target(os.path.join(other, 'deleted/build'), start), other)
-            self.assertEqual(at.changes_target(plain, start), start)                       # cd /tmp: start's repo
-            self.assertEqual(at.changes_target(None, plain), plain)                        # no repo: panel says so
-            self.assertEqual(at.changes_target(None, ''), '')
+            sr = at.session_repos
+            self.assertEqual(sr(os.path.join(other, 'sub'), start), ([start, other], other))   # Claude's repo is shown
+            self.assertEqual(sr(os.path.join(other, 'deleted/build'), start), ([start, other], other))
+            self.assertEqual(sr(plain, start), ([start], start))                               # cd /tmp: start's repo
+            # /add-dir folders: listed in a fixed order; gone ones and non-repos skipped
+            self.assertEqual(sr(plain, start, [third, other, plain, os.path.join(d, 'gone'), third]),
+                             ([start, third, other], start))
+            self.assertEqual(sr(None, plain, [third]), ([third], third))                       # only an added repo
+            gone = [os.path.join(d, f'gone{i}') for i in range(6)]
+            os.makedirs(os.path.join(d, 'rel', '.git'))
+            cwd = os.getcwd()
+            os.chdir(d)                  # 'rel' exists relative to here, so only the absolute-path check skips it
+            try:
+                self.assertEqual(sr(None, start, [*gone, 'rel', other])[0], [start, other])    # cap after filtering
+            finally:
+                os.chdir(cwd)
+            self.assertEqual(sr(None, plain), ([], plain))                                     # no repo: panel says so
+            self.assertEqual(sr(None, ''), ([], ''))
+
+    def test_transcript_reads_added_folders(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, 's.jsonl')
+            env = lambda dirs: {'type': 'attachment', 'attachment': {'type': 'environment', 'snapshot': {
+                'cwd': '/start', 'additionalWorkingDirectories': dirs}}}
+            with open(p, 'w') as f:
+                for x in (env(['/a', '/b']), env(['/b']), {'type': 'attachment', 'attachment': {'type': 'environment'}}):
+                    f.write(json.dumps(x, separators=(',', ':')) + '\n')
+            t = at.Transcript(p)
+            t.update()
+            self.assertEqual(t.dirs, [])                          # the latest snapshot wins, even an empty one
+            with open(p, 'a') as f:
+                f.write(json.dumps(env(['/c', 3]), separators=(',', ':')) + '\n')
+            t.update()
+            self.assertEqual(t.dirs, ['/c'])
 
 
 class PaletteTest(unittest.TestCase):

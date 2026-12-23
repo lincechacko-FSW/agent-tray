@@ -55,7 +55,7 @@ def _ts(s):
 
 class Transcript:
     """A session .jsonl parsed incrementally: each update() reads only bytes appended since the last one."""
-    __slots__ = ('path', 'offset', 'tok', 'day', 'model', 'models', 'ctx', 'window', 'cwd', 'cwd_last',
+    __slots__ = ('path', 'offset', 'tok', 'day', 'model', 'models', 'ctx', 'window', 'cwd', 'cwd_last', 'dirs',
                  'first_ts', 'last_ts', 'active', 'title', 'ai_title', 'cost', 'api_ms',
                  '_mid', '_pu', '_pday')
 
@@ -65,7 +65,8 @@ class Transcript:
         self.tok = [0, 0, 0, 0]      # input, output, cache read, cache write
         self.day = {}                # (y, m, d) -> [input+output+cache write, cache read]
         self.model = self.cwd = self.title = self.ai_title = self.cost = self.api_ms = None
-        self.cwd_last = None         # folder of the latest message: moves with /add-dir and cd, unlike cwd
+        self.cwd_last = None         # folder of the latest message: moves with cd, unlike cwd
+        self.dirs = []               # folders added with /add-dir (latest environment snapshot)
         self.models = {}             # insertion-ordered set
         self.ctx = 0
         self.window = CTX_STD
@@ -93,7 +94,7 @@ class Transcript:
     def _feed(self, line):
         # Cheap byte prefilter so most lines (tool output, snapshots) are never JSON-decoded.
         if not (b'"type":"assistant"' in line or b'"type":"user"' in line or b'"identity"' in line
-                or b'-title"' in line or b'"cost-state"' in line):
+                or b'-title"' in line or b'"cost-state"' in line or b'"environment"' in line):
             return
         try:
             d = json.loads(line)
@@ -115,9 +116,13 @@ class Transcript:
             if t == 'assistant':
                 self._assistant(d, ts)
         elif t == 'attachment':
-            ident = (d.get('attachment') or {}).get('identity')
+            a = d.get('attachment') or {}
+            ident = a.get('identity')
             if ident:
                 self.window = CTX_1M if '[1m]' in (ident.get('modelId') or '') else CTX_STD
+            if a.get('type') == 'environment':
+                dirs = (a.get('snapshot') or {}).get('additionalWorkingDirectories')
+                self.dirs = [x for x in dirs if isinstance(x, str) and x] if isinstance(dirs, list) else []
         elif t == 'custom-title':
             self.title = d.get('customTitle')
         elif t == 'ai-title':
@@ -521,6 +526,7 @@ class Monitor:
             'title': title if title != name else None,
             'cwd': s.get('cwd') or (t and t.cwd) or '',
             'work_cwd': t and t.cwd_last,    # where Claude works now; cwd stays the start folder (--resume needs it)
+            'dirs': (t and t.dirs) or [],     # /add-dir folders
             'pid': s.get('pid'),
             'proc_start': s.get('procStart') and str(s['procStart']),
             'status': status,
@@ -1603,6 +1609,7 @@ button.tab.focused { color: #FFFFFF; font-weight: 700; box-shadow: inset 0 -2px 
 .chg-M { color: #F5A524; } .chg-A { color: #4ADE80; } .chg-D { color: #F87171; }
 .chg-R { color: #60A5FA; } .chg-U { color: #F87171; } .chg-Q { color: #A3A3A3; }
 .chg-name { color: #E6E6E6; font-weight: 600; }
+.changes button.pinned { color: #60A5FA; }
 .panehead button.tab { padding: 2px 8px; }
 window.dash paned > separator { background-color: #1C1C1C; }
 button.primary.compact { padding: 2px 12px; }
@@ -1958,13 +1965,13 @@ def git_root(path):
     return None
 
 
-def changes_target(work, start):
-    """Folder for the Changes panel: the repo Claude works in now, else the start folder's repo, else start."""
-    for folder in (work, start):
-        root = folder and git_root(folder)
-        if root:
-            return root
-    return start
+def session_repos(work, start, dirs=()):
+    """A session's repos in a fixed order (start, /add-dir folders, Claude's folder now), and the one to show
+    by default: Claude's folder's repo, else the start folder's, else the first; with none, start (panel says why)."""
+    added = [git_root(d) for d in dirs if os.path.isabs(d) and os.path.isdir(d)][:6]   # gone: could hit an ancestor repo
+    first = [git_root(work) if work else None, git_root(start) if start else None]
+    repos = list(dict.fromkeys(r for r in (first[1], *added, first[0]) if r))
+    return repos, next((r for r in (*first, *repos) if r), start)
 
 
 class ChangesPanel(Gtk.Box):
@@ -1988,7 +1995,15 @@ class ChangesPanel(Gtk.Box):
         self.open = None                 # row shown in the diff view
         self._diff = None
         self.title = _lbl('name', ellipsize=Pango.EllipsizeMode.END, hexpand=True)
-        head = _box(self.title, _icon_btn('view-refresh-symbolic', 'Refresh changes', lambda _b: self.refresh(True)))
+        self.key, self.auto, self.repos = None, None, []
+        self.pins = {}                   # session key -> repo chosen in the ▾ menu (memory only)
+        self._picker_sig = None
+        self.picker = Gtk.MenuButton(image=Gtk.Image.new_from_icon_name('pan-down-symbolic', Gtk.IconSize.BUTTON),
+                                     relief=Gtk.ReliefStyle.NONE, focus_on_click=False, no_show_all=True)
+        _cls(self.picker, 'icon')
+        self.picker.get_accessible().set_name('Choose repository')
+        head = _box(self.title, self.picker,
+                    _icon_btn('view-refresh-symbolic', 'Refresh changes', lambda _b: self.refresh(True)))
         self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=120)
         self.msg = _lbl('faint', wrap=True, valign=Gtk.Align.START)
         self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
@@ -2021,8 +2036,14 @@ class ChangesPanel(Gtk.Box):
 
     # ---- what to follow, and when to refresh
 
-    def follow(self, cwd, status, now):
-        """Called with the focused session on every snapshot / focus change; refreshes only when it matters."""
+    def follow(self, cwd, status, now, key=None, repos=()):
+        """Called with the focused session on every snapshot / focus change; refreshes only when it matters.
+        cwd is the default choice; a repo picked in the ▾ menu for this session (key) wins while it's in repos."""
+        self.key, self.auto, self.repos = key, cwd, list(repos)
+        pin = self.pins.get(key)
+        if pin in self.repos:
+            cwd = pin
+        self._update_picker(pin if pin in self.repos else None)
         if cwd != self.cwd:
             self.cwd, self.status = cwd, status
             self.gen += 1
@@ -2036,6 +2057,44 @@ class ChangesPanel(Gtk.Box):
             self.refresh()
         elif status == 'busy' and now - self.last >= 5:   # edits show up while the agent works
             self.refresh()
+
+    def _update_picker(self, pin):
+        sig = (self.key, tuple(self.repos), pin)          # the key too: each session's menu pins that session
+        if sig == self._picker_sig:
+            return
+        if self.picker.get_active():
+            if self._picker_sig and self._picker_sig[0] == self.key:
+                return                   # menu open on this session: rebuild on the next snapshot
+            self.picker.set_active(False)        # another session now: close the old session's menu
+        self._picker_sig = sig
+        self.picker.set_visible(len(self.repos) >= 2)
+        ctx = self.picker.get_style_context()
+        (ctx.add_class if pin else ctx.remove_class)('pinned')     # pinned: the panel no longer follows Claude
+        self.picker.set_tooltip_text('Choose repository' + (f' · pinned to {show_path(os.fsencode(pin))}' if pin else ''))
+        names = [os.path.basename(r) for r in self.repos]
+        menu, item = Gtk.Menu(), None
+        for repo in (None, *self.repos):
+            name = os.path.basename(repo or '')
+            if names.count(name) > 1:            # two repos called "app": add their parent folders
+                name = os.path.join(os.path.basename(os.path.dirname(repo)), name)
+            item = Gtk.RadioMenuItem.new_with_label_from_widget(
+                item, show_path(os.fsencode(name)) if repo else 'Automatic (follows Claude)')
+            item.set_tooltip_text(show_path(os.fsencode(repo)) if repo else 'Show the repo Claude is working in (else the start folder\'s)')
+            item.set_active(repo == pin)
+            item.connect('toggled', self._on_pick, repo, self.key)     # the session this menu was built for
+            menu.append(item)
+        menu.show_all()
+        self.picker.set_popup(menu)
+
+    def _on_pick(self, item, repo, key):
+        if not item.get_active():
+            return                       # the item being switched off
+        if repo:
+            self.pins[key] = repo
+        else:
+            self.pins.pop(key, None)
+        # follow() rebuilds this menu: not from inside its signal. Read the state then (a snapshot may come first).
+        GLib.idle_add(lambda: self.follow(self.auto, self.status, time.time(), self.key, self.repos) and False)
 
     def refresh(self, force=False):
         if self.stalled and not force:
@@ -2862,11 +2921,11 @@ class Workspace(Gtk.Window):
         if r:
             self.card.set(r, now)
         self.card.set_visible(bool(r) and (preview or self.details.get_active()))
-        # The Changes panel follows the same session; a tab without a row yet uses its pane's folder.
-        # It gets a repo root, so a cd inside one repo changes nothing; /add-dir repos count via work_cwd.
-        cwd = changes_target(r.get('work_cwd'), r['cwd']) if r else \
-            changes_target(None, self.pane(t.name).get('cwd', '')) if t else None
-        self.changes.follow(cwd, r and r['status'], now)
+        # The Changes panel follows the same session. It gets repo roots, so a cd inside one repo changes nothing;
+        # the session's other repos (/add-dir) go in its ▾ menu. A tab without a row yet uses its pane's folder.
+        repos, cwd = (session_repos(r.get('work_cwd'), r['cwd'], r.get('dirs') or ()) if r else
+                      session_repos(None, self.pane(t.name).get('cwd', '')) if t else ([], None))
+        self.changes.follow(cwd, r and r['status'], now, r['key'] if r else t and t.name, repos)
 
     def _line(self, r, now):
         folder = os.path.basename(r['cwd'].rstrip('/')) or '~'
