@@ -1,6 +1,6 @@
 # agent-tray
 
-A Linux top-bar indicator for AI coding agents: **Claude Code** and **ChatGPT / Codex**. See every running session, the model it uses, how much context is left, token usage, time spent and your ChatGPT plan limits. Get popups with a soft chime when a task finishes or context runs low, and resume any session in one click without typing in a terminal.
+A Linux top-bar indicator for AI coding agents: **Claude Code** and **ChatGPT / Codex**. See every running session, the model it uses, how much context is left, token usage, time spent and your ChatGPT plan limits. Get popups with a soft chime when a task finishes or context runs low, and open, resume or start sessions in the app's own window, with tabs and up to four sessions side by side.
 
 > Unofficial community tool. Not affiliated with or endorsed by Anthropic or OpenAI. All icons (the ✨ AI sparkle, the orange spark and the teal hexagon) are drawn for this project and are not either company's logo.
 
@@ -59,7 +59,7 @@ Status is shown separately, by ⚡ busy / 💤 idle / ⏳ waiting in the menu an
 | Context 95% used | `🔴 poc-28 context almost full` · `run /compact or start a new session` |
 | ChatGPT 5-hour or weekly plan window passes 80% | `⚠️ ChatGPT 5-hour limit 82% used` · `Plan: plus · resets Tue 16:09` |
 
-- Each popup plays a short bell chime made for this app, and has an **Open dashboard** button:
+- Each popup plays a short bell chime made for this app, and has an **Open Agent Tray** button:
 
   | Popup | Chime |
   |---|---|
@@ -87,7 +87,7 @@ Status is shown separately, by ⚡ busy / 💤 idle / ⏳ waiting in the menu an
  ◔  🟢  Explain GNSS…    ⚡ busy · 28m               ▸
  ───────────────────────────────────────────────────────
  ↺  Resume a past session                           ▸     🟠 supervisor_main …   🟢 …
- ▦  Open dashboard…
+ ▦  Open Agent Tray…
  ↻  Refresh
  ───────────────────────────────────────────────────────
  ⏻  Quit
@@ -100,7 +100,8 @@ Hover over a session to open its submenu:
  ⏱  running 19m · active 7m
  📍  open in ChatGPT app
  ────────────
- ▶  Open copy in terminal
+ 🖥  Show in Agent Tray          (sessions running in the Agent Tray window)
+ ▶  Open copy in terminal      (sessions running in another terminal)
  💬  Open the ChatGPT app      (ChatGPT threads only)
  📁  Open folder
  📋  Copy resume command
@@ -110,31 +111,45 @@ Hover over a session to open its submenu:
 - Sessions are grouped by agent under a header with the agent's logo. The ChatGPT header shows your plan usage.
 - Each session has a **ring gauge icon** in its agent's colour, with the agent's mark inside. The ring fills with context used.
 - **Resume a past session ▸** lists the last 10 ended sessions from both agents (🟠 Claude, 🟢 ChatGPT).
-- The ChatGPT app often gives several threads the same name. Open threads with the same name in the same folder are listed **once** (the busy one, otherwise the most recently used), and same-named past threads get their first message and start time, e.g. `Study this project · "exit" · 12:22`.
+- The ChatGPT app often gives several threads the same name. Open threads with the same name in the same folder are listed **once** (the busy one, otherwise the most recently used), and same-named past threads get their first message and start time, e.g. `Study this project · "exit" · 23 Dec 12:22`. Claude sessions with the same name (often the same auto title) get their start date and time, e.g. `CSP implementation in CAN · 22 Dec 21:39`.
 
-### Dashboard
-A black window with an orange gradient header showing **Running**, **Busy**, **Today tokens** and **Cache reads**. Running sessions are grouped into a **Claude Code** section and a **ChatGPT** section, each with its logo and a count. The ChatGPT section also shows your plan usage (5-hour and weekly, with reset times). New cards slide in.
+### The Agent Tray window
+Open it from the app menu, the dock, or **Open Agent Tray…** in the icon menu.
 
-A switch under the header filters the dashboard to **All**, **🟠 Claude Code** or **🟢 ChatGPT · Codex**, with a live count on each button. It applies to both running and recently ended sessions, is instant, and is remembered the next time you open the dashboard (keys **1** / **2** / **3** work too).
+```
+┌ sidebar ─────────────────┬ tabs: ● fix the parser ⓧ  ● write docs ⓧ ─────────── [details] [▣ ▥ ▦] ┐
+│ [Claude Code 3] [Codex 0]│ ┌ ● fix the parser ⓧ ──────────┐┌ ● write docs ⓧ ───────────────────────┐ │
+│ + New Claude Code session│ │ claude                       ││ claude                                │ │
+│ 🔍 Search sessions       │ │                              ││                                       │ │
+│ Running                  │ │                              ││                                       │ │
+│ ● fix the parser  here   │ │                              ││                                       │ │
+│ ● gyrodriver  other term │ │                              ││                                       │ │
+│ Past sessions            │ │                              ││                                       │ │
+│ ○ old refactor  3h ago   │ │                              ││                                       │ │
+│ ┌ card: model, context ┐ │ │                              ││                                       │ │
+│ │ tokens, time, ⏹ end  │ │ │                              ││                                       │ │
+│ └──────────────────────┘ │ └──────────────────────────────┘└───────────────────────────────────────┘ │
+└──────────────────────────┴─────────────────────────────────────────────────────────────────────────┘
+```
 
-Each card has its agent's colour: a coloured left stripe, a faint tint and the agent logo next to the name. Ended cards use a dimmer stripe.
+- **Spaces:** the two buttons at the top of the sidebar switch between Claude Code and ChatGPT · Codex sessions, each with a live count.
+- **Past sessions** lists every past session Claude Code and Codex still keep (up to 200 each), newest first. The list scrolls; the search box above it (**Ctrl+Shift+F**, Esc clears) filters both lists by session name and folder.
+- **Sessions run in tmux**, on the app's own tmux server (`tmux -L agent-tray`, never your own tmux). Closing the window or quitting the app leaves them running; after the app restarts, they come back as tabs.
+- **Closing a tab or pane (ⓧ)** asks: **End session** stops the agent (the conversation stays resumable), **Keep running** hides the tab and leaves the session running in the background (it stays in the sidebar and the top-bar menu; click it to bring the tab back). A tab whose session already ended just closes.
+- **Click a session** in the sidebar to open it in a tab, or to jump to its tab if it's already open. Several sessions can be open at once.
+  - An ended session is resumed in a new tab (`claude --resume <id>` / `codex resume <id>`).
+  - A session running in another terminal shows its card with **Open copy**, which forks it into a tab once (`--fork-session` / `codex fork`). The original is untouched.
+  - ChatGPT app threads have no terminal; clicking one brings up the ChatGPT app.
+- **+ New session** asks for a folder and starts `claude` (or `codex`) there in a new tab.
+- **Split view:** the three buttons at the top right show one session, two side by side, or four in a 2×2 grid. Clicking a tab puts it into the focused pane (or an empty one). In split views each pane has its own title bar with the session name and a red ⓧ right after it, so you close the pane you mean. Click a pane's name to type in it; the pane with the keyboard has an orange underline.
+- **The card** at the bottom of the sidebar shows the focused session: model, context left, tokens, time, cost, and ⏹ **End session**. Hover the folder for the PID and where it runs. The ⓘ button hides it.
+- When a session's agent exits, its tab says **This session has ended** with **Resume** (restarts it in the same tab) and **Close tab**.
 
-Each card shows:
-- agent logo, name, project folder, status pill (busy / idle / ⏳ waiting / ended) and an agent label (**Claude Code**, **ChatGPT** for app threads, or **Codex CLI**)
-- model(s) used, including subagent models, and whether it is a 1M-context model
-- a context bar with **% left**
-- tokens: input, output, cache read, cache write (Claude subagents included)
-- time running, active time, last message, and API time and cost when available (Claude)
+Keys inside a terminal: **Shift+Enter** for a new line in the prompt, **Ctrl+Shift+C** / **Ctrl+Shift+V** to copy and paste, **Ctrl+Shift+W** to close the tab (same question as ⓧ). **Ctrl+Shift+F** jumps to the session search box, from anywhere in the window. Select text with **Shift+drag** (a plain drag goes to tmux). The mouse wheel scrolls the session's history. Every other key goes to Claude Code or Codex, including Ctrl+B and Esc.
 
-### Resume in one click
-| Session | Button | Runs in a new terminal |
-|---|---|---|
-| Ended Claude session | **Open session** | `claude --resume <id>` |
-| Running Claude session | **Open copy** | `claude --resume <id> --fork-session` (the original is untouched) |
-| Ended ChatGPT / Codex thread | **Open session** | `codex resume <id>` |
-| Open ChatGPT / Codex thread | **Open copy** | `codex fork <id>` (the original is untouched) |
+Sessions in the window start through a login shell (`bash -l`), so they get what `~/.profile` sets, not what only `~/.bashrc` sets. Put PATH, proxy or `ANTHROPIC_*` variables the agents need in `~/.profile`. Each session runs in its own systemd scope, like a terminal tab, so the system can't kill them all at once under memory pressure.
 
-ChatGPT cards also have a ↗ button that brings the ChatGPT app to the front. Running cards have a ⏹ **End session** button at the far right (see [Ending a session](#ending-a-session)).
+Without `tmux` or `gir1.2-vte-2.91`, the window still lists sessions, and opening one starts it in `gnome-terminal` as before.
 
 ### Light on resources
 - Reads only the lines added to session files since the last check
@@ -164,8 +179,8 @@ ChatGPT cards also have a ↗ button that brings the ChatGPT app to the front. R
   - GNOME needs the **AppIndicator** extension. Ubuntu has it enabled by default (`ubuntu-appindicators@ubuntu.com`).
   - KDE, XFCE, Cinnamon and MATE support tray icons out of the box.
 - Python 3.10+ with PyGObject (GTK 3). Preinstalled on Ubuntu.
-- `gir1.2-ayatanaappindicator3-0.1`. `install.sh` installs it.
-- `gnome-terminal`, used by the resume buttons.
+- `gir1.2-ayatanaappindicator3-0.1`, `gir1.2-vte-2.91` and `tmux`. `install.sh` installs them.
+- `gnome-terminal`, used by **Open copy in terminal** in the icon menu.
 - A desktop notification service for popups (built into GNOME, KDE and most desktops).
 - At least one agent:
   - [Claude Code](https://docs.claude.com/en/docs/claude-code), with sessions in `~/.claude/`
@@ -180,12 +195,15 @@ bash install.sh
 ```
 
 `install.sh` will:
-1. Install the tray-icon library with `apt` (asks for your sudo password)
-2. Stop any running copy, and remove an old `claude-tray` install if there is one
-3. Add Claude Code **hooks** to `~/.claude/settings.json` for exact session status (your other settings are kept, and a backup is saved as `settings.json.agent-tray-backup`)
-4. Add an `agent-tray` command in `~/.local/bin`
-5. Add an app-menu entry (**Agent Tray**) and start the app automatically at login
-6. Start it now
+1. Install what's missing with `apt` (asks for your sudo password): the tray-icon library, `gir1.2-vte-2.91` for the embedded terminals, and `tmux`
+2. Stop any running copy, and remove an old `claude-tray` or `agent-tray` install if there is one
+3. Add an app-menu entry (**Agent Tray**) with its own icon, and pin it to the dock (skip the pin with `bash install.sh --no-pin`)
+4. Start the top-bar icon automatically at login (icon only, no window)
+5. Add Claude Code **hooks** to `~/.claude/settings.json` for exact session status (your other settings are kept, and a backup is saved as `settings.json.agent-tray-backup`)
+6. Add an `agent-tray` command in `~/.local/bin`
+7. Start it now
+
+Opening **Agent Tray** from the app menu or the dock while it's already running brings up its window; it never starts a second copy.
 
 > Hooks apply to Claude sessions **started or resumed after** installing. Restart open sessions (`/exit`, then `claude --resume`) to get exact status there.
 
@@ -198,32 +216,40 @@ bash install.sh
 | Start | `agent-tray`, or open **Agent Tray** from the app menu |
 | See sessions | Click the icon in the top bar |
 | See one session's details | Icon menu, then hover over the session |
-| Open the dashboard | Icon menu, then **Open dashboard…**; or middle-click the icon; or click **Open dashboard** on a popup |
-| Close the dashboard | ✕ at the top-right, or press **Esc** (the icon stays in the top bar) |
-| Show only Claude or ChatGPT / Codex sessions | The **All / 🟠 Claude Code / 🟢 ChatGPT · Codex** switch under the dashboard header, or keys **1** / **2** / **3** |
-| Resume an ended session | **Open session** on its card, or icon menu, then **Resume a past session ▸** |
-| Open a running session | **Open copy** on its card, or icon menu, then session, then **Open copy in terminal** (a forked copy) |
+| Open the window | App menu or dock; icon menu, then **Open Agent Tray…**; middle-click the icon; or **Open Agent Tray** on a popup |
+| Close the window | ✕ at the top-right (sessions keep running; the icon stays in the top bar) |
+| Switch between Claude and ChatGPT / Codex | The two space buttons at the top of the sidebar |
+| Start a new session | **+ New session** in the sidebar, then pick a folder |
+| Find a session | Type in the search box above the sidebar lists (**Ctrl+Shift+F**); Esc clears it |
+| Resume an ended session | Click it under **Past sessions** (opens in a tab; type in the search box to find it), or icon menu, then **Resume a past session ▸** (opens a terminal window) |
+| Open a running session | Click it in the sidebar. Sessions from another terminal get **Open copy** (a forked copy) |
+| Show 1, 2 or 4 sessions at once | The split buttons at the top right of the window |
 | Bring up the ChatGPT app | ↗ on a ChatGPT card, the **CHATGPT** menu header, or **Open the ChatGPT app** in a thread's submenu |
 | Open the project folder | 📁 on a card, or icon menu, then session, then **Open folder** |
 | Copy the resume command | 📋 on a card, or icon menu, then session, then **Copy resume command** |
-| End a running session | ⏹ at the far right of a running card, or icon menu, then session, then **⏹ End session…** (asks first; the conversation stays resumable) |
-| Refresh now | ↻ in the dashboard title bar, or icon menu, then **Refresh** |
+| Close a tab or pane | ⓧ on the tab or the pane's title bar, then **End session** or **Keep running** |
+| End a running session | ⓧ on its tab or pane, then **End session**; ⏹ at the far right of a running card; or icon menu, then session, then **⏹ End session…** (asks first; the conversation stays resumable) |
+| Refresh now | ↻ in the window's title bar, or icon menu, then **Refresh** |
 | Stop | Icon menu, then **Quit** |
 
 Closing the terminal you started it from doesn't stop the app, and starting it twice won't add a second icon. Resume terminals always open as new windows, whichever way the app was started.
 
 ### Ending a session
-**⏹ End session…** in a session's submenu, or the ⏹ button on a running dashboard card, stops that agent process after you confirm:
+**⏹ End session…** in a session's submenu, or ⏹ on the session card in the window, stops that agent process after you confirm:
 - It sends a normal stop (SIGTERM) so the agent exits cleanly. If it is still running after 5 s (`END_GRACE_S`), it asks before a **Force stop** (SIGKILL).
 - Right before stopping, it re-checks that the PID still belongs to the same `claude` / `codex` process, so a recycled PID is never hit.
 - Works for Claude Code sessions and Codex CLI sessions (when one `codex` process runs in that folder). Threads inside the **ChatGPT app** share one process, so for those the item opens the app instead.
 - The conversation is saved, and the session moves to **Resume a past session**.
 
+**ⓧ on a tab or pane, then End session** closes the session's tmux session instead: the agent gets a hang-up and exits, the same as closing a terminal window. The conversation is saved the same way.
+
 ### Command-line options
 
 ```bash
-agent-tray                # start in the background (default)
+agent-tray                # start with the window open (or, if running, open it); detaches from the terminal
+agent-tray --background   # start with only the top-bar icon, no window (used at login)
 agent-tray --foreground   # stay attached to the terminal and print logs
+agent-tray --pin          # pin Agent Tray to the dock (--unpin removes it)
 agent-tray --dump         # print the current session data (both agents) as JSON and exit
 agent-tray --install-hooks   # add the Claude Code status hooks to ~/.claude/settings.json
 agent-tray --remove-hooks    # remove them again (other settings are kept)
@@ -261,7 +287,8 @@ Edit these constants in `agent_tray.py` (search for the name), then restart the 
 | `POLL_S` | `3` | Seconds between checks of live sessions |
 | `SLOW_S` | `30` | Seconds between rescans for ended Claude sessions and today's totals |
 | `IDLE_GAP_S` | `300` | Gaps between messages longer than this don't count as active time |
-| `ENDED_SHOWN` | `10` | Number of recently ended sessions to list |
+| `ENDED_SHOWN` | `10` | Past sessions in the icon menu |
+| `HISTORY_MAX` | `200` | Past sessions per agent in the window's sidebar (also how many Codex threads are read) |
 | `ANIM_MS` | see file | Frame speed of each icon animation in milliseconds (`orbit` = busy satellite, default 200) |
 
 ## What the numbers mean
@@ -298,11 +325,12 @@ Icon frames are small SVGs generated once into `~/.cache/agent-tray/`.
 ## Uninstall
 
 ```bash
-agent-tray --remove-hooks
-pkill -f "^(/usr/bin/)?python3 .*agent[-_]tray"
-rm ~/.local/bin/agent-tray ~/.config/autostart/agent-tray.desktop ~/.local/share/applications/agent-tray.desktop
-rm -rf ~/.cache/agent-tray
+bash install.sh --uninstall
 ```
+
+This stops the app and removes the hooks, the dock pin, the menu and autostart entries, and the `agent-tray` command. Settings stay in `~/.cache/agent-tray`; delete that folder too for a clean reset.
+
+> The hooks and menu entry point at the folder you installed from. Uninstall **before** deleting or moving that folder, otherwise every Claude Code event shows a hook error.
 
 ## Troubleshooting
 
@@ -313,7 +341,7 @@ rm -rf ~/.cache/agent-tray
 - **A Claude session says "status estimated":** it isn't using the hooks yet (it was started before they were installed, or they were removed). Restart it (`/exit`, then `claude --resume`), or run `agent-tray --install-hooks`. Estimated sessions never trigger popups.
 - **A popup you didn't expect:** every popup is logged with its time in `~/.cache/agent-tray/agent-tray.log`.
 - **ChatGPT threads don't show:** check that `~/.codex/` exists and has a `state_*.sqlite` file, and run `agent-tray --dump` to see what the app reads.
-- **"Already running" but no icon, or after an update:** run `bash install.sh`, or `pkill -f "^(/usr/bin/)?python3 .*agent[-_]tray"; agent-tray`.
+- **No icon, or after an update:** run `bash install.sh`. Startup errors are in `~/.cache/agent-tray/agent-tray.log`.
 - **Open session does nothing:** check that `gnome-terminal` is installed (`which gnome-terminal`), then look in `~/.cache/agent-tray/agent-tray.log` for the error.
 - **End session says "No codex process is running in this folder":** that Codex CLI thread isn't running in any terminal any more. Refresh the menu; it should be under **Resume a past session**.
 - **Resume says the conversation was not found:** the project folder was moved or deleted, and Claude Code finds sessions by folder.
@@ -321,6 +349,7 @@ rm -rf ~/.cache/agent-tray
 
 ## Roadmap
 
+- Git changes panel in the window (files changed by the focused session)
 - More agents (Gemini CLI, Aider…)
 - Support more terminals (Ptyxis, Konsole, xfce4-terminal, Kitty…) for **Open session**
 - `install.sh` support for `dnf` and `pacman`
