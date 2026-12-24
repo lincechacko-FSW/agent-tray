@@ -59,7 +59,7 @@ Status is shown separately, by ⚡ busy / 💤 idle / ⏳ waiting in the menu an
 | Context 95% used | `🔴 poc-28 context almost full` · `run /compact or start a new session` |
 | ChatGPT 5-hour or weekly plan window passes 80% | `⚠️ ChatGPT 5-hour limit 82% used` · `Plan: plus · resets Tue 16:09` |
 
-- Each popup plays a short bell chime made for this app, and has an **Open Agent Tray** button:
+- Each popup plays a short bell chime made for this app. Session popups have a **Show session** button that shows that session, as clicking it in the sidebar does (if it has ended, just the window; a popup never restarts a session); the plan-limit popup has **Open Agent Tray**:
 
   | Popup | Chime |
   |---|---|
@@ -147,7 +147,19 @@ Open it from the app menu, the dock, or **Open Agent Tray…** in the icon menu.
 - **The card** at the bottom of the sidebar shows the focused session: model, context left, tokens, time, cost, and ⏹ **End session**. Hover the folder for the PID and where it runs. The ⓘ button hides it.
 - When a session's agent exits, its tab says **This session has ended** with **Resume** (restarts it in the same tab) and **Close tab**.
 
-Keys inside a terminal: **Shift+Enter** for a new line in the prompt, **Ctrl+Shift+C** / **Ctrl+Shift+V** to copy and paste, **Ctrl+Shift+W** to close the tab (same question as ⓧ). **Ctrl+Shift+F** jumps to the session search box, from anywhere in the window. Select text with **Shift+drag** (a plain drag goes to tmux). The mouse wheel scrolls the session's history. Every other key goes to Claude Code or Codex, including Ctrl+B and Esc.
+Keys inside a terminal: **Shift+Enter** for a new line in the prompt, **Ctrl+Shift+C** / **Ctrl+Shift+V** to copy and paste, **Ctrl+Shift+W** to close the tab (same question as ⓧ). Drag, double-click or triple-click to select text (middle-click pastes it); the selection covers what's on screen, so in a session that's printing output, scroll up a little first to freeze the view. The mouse wheel scrolls the session's history. A program inside the terminal that captures the mouse no longer gets plain clicks.
+
+Window keys, from anywhere in the window:
+
+| Key | Does |
+|---|---|
+| **Ctrl+PgDn** / **Ctrl+PgUp** | Next / previous tab (in split view it goes into the focused pane) |
+| **Alt+1** … **Alt+8**, **Alt+9** | Tab 1 to 8, last tab (not on layouts where digits need Shift, such as AZERTY) |
+| **Ctrl+Shift+A** | Next session in this window waiting for your permission (⏳), Claude Code and Codex |
+| **Ctrl++** / **Ctrl+−** / **Ctrl+0**, or **Ctrl+wheel** | Bigger / smaller / normal text in all terminals (remembered) |
+| **Ctrl+Shift+F** | Session search box |
+
+These keys don't reach Claude Code or Codex; every other key, apart from the terminal keys above, does, including Ctrl+B and Esc. **Ctrl+−** zooms out; for undo in Claude Code use **Ctrl+Shift+−** (Ctrl+_).
 
 Sessions in the window start through a login shell (`bash -l`), so they get what `~/.profile` sets, not what only `~/.bashrc` sets. Put PATH, proxy or `ANTHROPIC_*` variables the agents need in `~/.profile`. Each session runs in its own systemd scope, like a terminal tab, so the system can't kill them all at once under memory pressure.
 
@@ -219,7 +231,7 @@ Opening **Agent Tray** from the app menu or the dock while it's already running 
 | Start | `agent-tray`, or open **Agent Tray** from the app menu |
 | See sessions | Click the icon in the top bar |
 | See one session's details | Icon menu, then hover over the session |
-| Open the window | App menu or dock; icon menu, then **Open Agent Tray…**; middle-click the icon; or **Open Agent Tray** on a popup |
+| Open the window | App menu or dock; icon menu, then **Open Agent Tray…**; middle-click the icon; or **Show session** / **Open Agent Tray** on a popup |
 | Close the window | ✕ at the top-right (sessions keep running; the icon stays in the top bar) |
 | Switch between Claude and ChatGPT / Codex | The two space buttons at the top of the sidebar |
 | Start a new session | **+ New session** in the sidebar, then pick a folder |

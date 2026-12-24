@@ -4,7 +4,9 @@ import json
 import os
 import tempfile
 import time
+import types
 import unittest
+import unittest.mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _spec = importlib.util.spec_from_file_location('agent_tray', os.path.join(HERE, '..', 'agent_tray.py'))
@@ -439,6 +441,115 @@ class WorkFolderTest(unittest.TestCase):
                 f.write(json.dumps(env(['/c', 3]), separators=(',', ':')) + '\n')
             t.update()
             self.assertEqual(t.dirs, ['/c'])
+
+
+class WindowHelpersTest(unittest.TestCase):
+    def test_zoom_steps_clamp_and_reset(self):
+        s = 1.0
+        for _ in range(3):
+            s = at.zoom_scale(s, 1)
+        self.assertEqual(s, 1.33)
+        for _ in range(3):
+            s = at.zoom_scale(s, -1)
+        self.assertEqual(s, 1.0)                      # in and back out lands on 100% (no drift)
+        for _ in range(30):
+            s = at.zoom_scale(s, 1)
+        self.assertEqual(s, at.FONT_MAX)
+        self.assertEqual(at.zoom_scale(0.5, -1), at.FONT_MIN)
+        self.assertEqual(at.zoom_scale(2.4, 0), 1.0)
+
+    def test_cycle_wraps_and_starts_at_an_end(self):
+        tabs = ['a', 'b', 'c']
+        self.assertEqual(at.cycle(tabs, 'a', 1), 'b')
+        self.assertEqual(at.cycle(tabs, 'c', 1), 'a')
+        self.assertEqual(at.cycle(tabs, 'a', -1), 'c')
+        self.assertEqual(at.cycle(tabs, None, 1), 'a')    # nothing focused / focused one isn't waiting
+        self.assertEqual(at.cycle(tabs, 'x', -1), 'c')
+        self.assertIsNone(at.cycle([], 'a', 1))
+        self.assertEqual(at.cycle(['a'], 'a', 1), 'a')
+
+    def test_next_waiting_starts_after_focused_and_skips_other_terminals(self):
+        live = [{'tmux': 'A', 'status': 'waiting'}, {'tmux': 'B', 'status': 'idle'}, {'tmux': 'C', 'status': 'idle'},
+                {'tmux': None, 'status': 'waiting'}, {'tmux': 'D', 'status': 'waiting'}]
+        opened = []
+        ws = types.SimpleNamespace(snap={'live': live}, focused='C', open_row=lambda r: opened.append(r['tmux']))
+        for focused in ('C', 'D', 'A', None):
+            ws.focused = focused
+            at.Workspace.next_waiting(ws)
+        self.assertEqual(opened, ['D', 'A', 'D', 'A'])
+        ws.snap = {'live': [{'tmux': None, 'status': 'waiting'}]}
+        at.Workspace.next_waiting(ws)
+        self.assertEqual(len(opened), 4)              # waiting only in another terminal: nothing to jump to
+
+    def test_mouse_adds_shift_only_to_our_drags(self):
+        P, R, M = at.Gdk.EventType.BUTTON_PRESS, at.Gdk.EventType.BUTTON_RELEASE, at.Gdk.EventType.MOTION_NOTIFY
+        S, C, B1 = at.Gdk.ModifierType.SHIFT_MASK, at.Gdk.ModifierType.CONTROL_MASK, at.Gdk.ModifierType.BUTTON1_MASK
+        t = at.Term.__new__(at.Term)
+        t._held = set()
+        v = types.SimpleNamespace(unselect_all=lambda: None)
+
+        def shifted(type_, button=1, state=0):
+            e = types.SimpleNamespace(type=type_, button=button, state=state)
+            t._on_mouse(v, e)
+            return bool(e.state & S)
+        self.assertEqual([shifted(M, state=B1), shifted(R)], [False, False])     # not our press
+        self.assertEqual([shifted(P), shifted(M, state=B1), shifted(R, state=B1)], [True, True, True])
+        self.assertFalse(shifted(M))
+        self.assertEqual([shifted(P, 3), shifted(P, state=C), shifted(R, state=C)], [False, False, False])
+        self.assertEqual([shifted(P, 2), shifted(R, 2)], [True, True])
+        shifted(P)                                    # its release is lost (grab broken mid-drag) ...
+        self.assertEqual([shifted(P, state=C), shifted(M, state=C | B1), shifted(R, state=C)], [False] * 3)   # ... Ctrl+drag still to tmux
+
+
+class PopupTest(unittest.TestCase):
+    def setUp(self):
+        self.calls = []
+        live = [{'key': 'claude:1', 'sid': 's1'}, {'key': 'claude:2', 'sid': 's2'}]
+        self.app = types.SimpleNamespace(snap={'live': live, 'ended': [{'key': 'claude:old', 'sid': 'old'}]},
+                                         win=types.SimpleNamespace(get_visible=lambda: True),
+                                         show_row=lambda r: self.calls.append(r['key']),
+                                         show_dashboard=lambda: self.calls.append('window'))
+
+    def test_popup_finds_live_session_and_never_resumes(self):
+        for target in (('claude:1', 's1'), ('claude:gone', 's2'), ('claude:gone', 'old'), None):
+            at.App.show_popup(self.app, target, None)
+        self.assertEqual(self.calls, ['claude:1', 'claude:2', 'window', 'window'])
+
+    def test_hidden_window_is_presented_again_only_with_a_token(self):
+        idles, tokens, presented, at_show, shown = [], [], [], [], [False]
+        self.app.win = types.SimpleNamespace(get_visible=lambda: shown[0], present=lambda: presented.append(1))
+        self.app.show_row = lambda r: (at_show.append(list(tokens)), shown.__setitem__(0, True))
+        with unittest.mock.patch.object(at.GLib, 'idle_add', idles.append), \
+                unittest.mock.patch.object(at, 'set_activation_token', tokens.append):
+            at.App.show_popup(self.app, ('claude:1', 's1'), None)
+            self.assertEqual((idles, tokens), ([], []))        # no token: nothing more to do
+            shown[0] = False
+            at.App.show_popup(self.app, ('claude:1', 's1'), 'tok')     # hidden: presented again from idle
+            at.App.show_popup(self.app, ('claude:1', 's1'), 'tok2')    # already visible: no second present
+        self.assertEqual((len(idles), tokens), (1, ['tok', 'tok2']))
+        self.assertEqual(at_show[1], ['tok'])                # token set before the window is shown
+        self.assertFalse(idles[0]())                         # one-shot idle, and it presents the window
+        self.assertEqual(presented, [1])
+
+    def test_notifier_tracks_ids_and_tokens(self):
+        got = []
+        n = at.Notifier.__new__(at.Notifier)
+        n.on_action, n.ids, n.target, n.token = (lambda tg, tok: got.append((tg, tok))), {}, {}, None
+
+        def sent(nid):
+            n._sent(types.SimpleNamespace(call_finish=lambda _r: (nid,)), None, ('sA', ('claude:a', 'sA')))
+
+        def sig(name, nid, arg):
+            n._signal(None, None, name, at.GLib.Variant('(us)', (nid, arg)))
+        sent(7)
+        sent(9)                                       # old popup closed: new id, the old one is forgotten
+        self.assertEqual((n.ids, n.target), ({'sA': 9}, {9: ('claude:a', 'sA')}))
+        sig('ActivationToken', 9, 'tok')
+        sig('ActionInvoked', 9, 'dash')
+        sig('ActionInvoked', 7, 'dash')               # forgotten id (or another app's popup): ignored
+        sig('ActivationToken', 5, 'other')
+        sig('ActionInvoked', 9, 'default')            # token for another popup: not used
+        self.assertEqual(got, [(('claude:a', 'sA'), 'tok'), (('claude:a', 'sA'), None)])
 
 
 class PaletteTest(unittest.TestCase):
