@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """agent-tray: top-bar indicator for AI coding agents (Claude Code, ChatGPT / Codex): sessions, models, tokens, time."""
+__version__ = '0.4.0'
 import collections
+import ctypes
 import glob
 import json
 import math
@@ -852,13 +854,24 @@ set -g remain-on-exit on
 set -g default-terminal tmux-256color
 set -g extended-keys on
 set -g history-limit 50000
+set -g mode-keys emacs
+# Selecting: a drag past the edge scrolls, the wheel and arrow keys extend it, and it stays highlighted until
+# Agent Tray copies it (Ctrl+Shift+C). source-file can't bring back a default an older version unbound.
+bind -n WheelUpPane if -F "#{||:#{alternate_on},#{pane_in_mode},#{mouse_any_flag}}" { send -M } { copy-mode }
+bind -T copy-mode WheelDownPane select-pane \\; if -F "#{selection_present}" { send -X -N 5 scroll-down } { send -X -N 5 scroll-down-and-cancel }
+unbind -T copy-mode MouseDragEnd1Pane
+bind -T copy-mode MouseDown1Pane select-pane \\; send -X clear-selection
+bind -n DoubleClick1Pane select-pane -t = \\; if -F "#{||:#{pane_in_mode},#{mouse_any_flag}}" { send -M } { copy-mode -H ; send -X select-word }
+bind -n TripleClick1Pane select-pane -t = \\; if -F "#{||:#{pane_in_mode},#{mouse_any_flag}}" { send -M } { copy-mode -H ; send -X select-line }
+bind -T copy-mode DoubleClick1Pane select-pane \\; send -X select-word
+bind -T copy-mode TripleClick1Pane select-pane \\; send -X select-line
 """
 # Each agent gets its own systemd scope (like a terminal tab), so one OOM kill can't take every session;
 # systemd-run --scope execs in place, so the pane pid stays the agent's pid.
 _USER_SYSTEMD = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}', 'systemd', 'private')
 PANE_EXEC = ('exec systemd-run --user --scope --collect --quiet -- "$0" "$@"'
              if shutil.which('systemd-run') and os.path.exists(_USER_SYSTEMD) else 'exec "$0" "$@"')
-TMUX_FMT = '#{session_name}\t#{pane_pid}\t#{pane_dead}\t#{@agent}\t#{@sid}\t#{pane_start_path}'
+TMUX_FMT = '#{session_name}\t#{pane_pid}\t#{pane_dead}\t#{@agent}\t#{@sid}\t#{@order}\t#{pane_start_path}'
 
 
 def tmux(*args):
@@ -868,7 +881,7 @@ def tmux(*args):
     env = {k: v for k, v in os.environ.items() if k not in ('TMUX', 'TMUX_PANE')}
     try:
         p = subprocess.run([TMUX, '-L', TMUX_SOCK, '-f', TMUX_CONF, *args], env=env,
-                           capture_output=True, text=True, timeout=5)
+                           capture_output=True, text=True, errors='replace', timeout=5)
     except (OSError, subprocess.TimeoutExpired) as e:
         print('tmux', args[0], 'failed:', e, file=sys.stderr)
         return None
@@ -884,12 +897,13 @@ def tmux_target(name):
 
 
 def tmux_parse(out):
-    """list-panes output -> {session: {'pid', 'dead', 'agent', 'sid', 'cwd'}}."""
+    """list-panes output -> {session: {'pid', 'dead', 'agent', 'sid', 'order', 'cwd'}}."""
     panes = {}
     for line in (out or '').splitlines():
-        f = line.split('\t')
-        if len(f) == 6 and f[1].isdigit():
-            panes[f[0]] = {'pid': int(f[1]), 'dead': f[2] == '1', 'agent': f[3], 'sid': f[4] or None, 'cwd': f[5]}
+        f = line.split('\t', 6)         # the path is last, so a tab inside it stays in it
+        if len(f) == 7 and f[1].isdigit():
+            panes[f[0]] = {'pid': int(f[1]), 'dead': f[2] == '1', 'agent': f[3], 'sid': f[4] or None,
+                           'order': int(f[5]) if f[5].isdigit() else None, 'cwd': f[6]}
     return panes
 
 
@@ -900,22 +914,31 @@ def tmux_panes():
     return tmux_parse(tmux('list-panes', '-a', '-F', TMUX_FMT))
 
 
+def tmux_sync_conf():
+    """Writes tmux.conf if this version changed it; a server still running from before gets it via source-file."""
+    try:
+        with open(TMUX_CONF) as f:
+            if f.read() == TMUX_CONF_TEXT:
+                return
+    except OSError:
+        pass
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        with open(TMUX_CONF, 'w') as f:
+            f.write(TMUX_CONF_TEXT)
+    except OSError as e:
+        print('could not write tmux.conf:', e, file=sys.stderr)
+        return
+    if tmux('list-sessions') is not None:
+        tmux('source-file', TMUX_CONF)
+
+
 def tmux_server():
     """Starts the private server as its own systemd user service, so it outlives the app; False if unavailable."""
     if not TMUX:
         return False
-    try:
-        with open(TMUX_CONF) as f:
-            same = f.read() == TMUX_CONF_TEXT
-    except OSError:
-        same = False
-    if not same:
-        os.makedirs(CACHE_DIR, exist_ok=True)
-        with open(TMUX_CONF, 'w') as f:
-            f.write(TMUX_CONF_TEXT)
+    tmux_sync_conf()
     if tmux('list-sessions') is not None:
-        if not same:                         # updated app, server still running: apply the new settings
-            tmux('source-file', TMUX_CONF)
         return True
     try:
         p = subprocess.run(['systemd-run', '--user', '--quiet', '--collect', f'--unit={TMUX_UNIT}', '--',
@@ -1156,6 +1179,9 @@ def _dock_pin(add):
 
 
 if __name__ == '__main__':
+    if '--version' in sys.argv:              # before the fork and GTK: works without a display
+        print('agent-tray', __version__)
+        sys.exit(0)
     if '--hook' in sys.argv:                 # called by Claude Code: must stay fast, no GTK
         run_hook()
         sys.exit(0)
@@ -1199,14 +1225,17 @@ AMBER, RED = ('#FCD34D', '#D97706'), ('#F87171', '#B91C1C')
 ANIM_MS = {'spawn': 85, 'done': 120, 'close': 110, 'warn': 110, 'full': 110, 'orbit': 200, 'ignite': 80}
 SAT_COLORS = {'claude': '#FF9F6E', 'codex': '#3DDCA8'}   # busy satellite glow per agent
 NOTIFY_MIN_S = 10     # only popup for tasks that ran at least this long
-SOUND = True          # play a soft chime with each popup (GNOME keeps it silent during Do Not Disturb)
 # Chimes as [(start s, Hz)], volume: rising "mission complete", falling "heads-up", low "limit" nudge.
 CHIMES = {'done': ([(0, 659.25), (0.11, 987.77), (0.22, 1318.5)], .32),
           'warn': ([(0, 783.99), (0.16, 587.33)], .28),
           'limit': ([(0, 523.25), (0.14, 523.25), (0.28, 392.0)], .28)}
 LABEL_FLASH_S = 4     # how long an event message stays next to the icon
-CTX_WARN, CTX_FULL = 0.80, 0.95   # context-used fractions that trigger a warning / "almost full" popup
-CTX_REARM = 0.70      # warnings reset once usage drops below this (after /compact or /clear)
+# Preferences window settings (saved in prefs.json). Context levels are % used; warnings re-arm 10 points
+# below the warn level (after /compact or /clear). question_bg: Claude Code's "your message" bar (greys 236/237).
+SETTINGS_DEFAULT = {'sound': True, 'ctx_warn': 80, 'ctx_full': 95, 'term_font': 'Monospace 11',
+                    'question_bg': '#3B6FB6'}
+SETTINGS = dict(SETTINGS_DEFAULT)      # filled from prefs.json by App.__init__
+REPO_URL = 'https://github.com/lincechacko-FSW/agent-tray'
 END_GRACE_S = 5       # seconds to wait after a polite stop before offering Force stop
 LIMIT_WARN = 0.80     # ChatGPT plan window (5-hour / weekly) usage that triggers a popup
 WARN_ACTIVE_S = 3600  # context warnings only for sessions with a message in the last hour
@@ -1431,8 +1460,10 @@ class Notifier:
     """Silent desktop popups over org.freedesktop.Notifications; one replaceable popup per session."""
 
     def __init__(self, on_action):
-        self.on_action = on_action
-        self.ids = {}                    # session key -> notification id
+        self.on_action = on_action       # called with (row key, sid) or None, and the activation token or None
+        self.ids = {}                    # popup key -> notification id
+        self.target = {}                 # notification id -> (row key, sid) of its session, or None
+        self.token = None                # (notification id, token) from ActivationToken, sent just before a click
         self.proxy = None
         try:
             self.proxy = Gio.DBusProxy.new_for_bus_sync(
@@ -1443,29 +1474,56 @@ class Notifier:
         except GLib.Error as e:
             print('notifications unavailable:', e.message, file=sys.stderr)
 
-    def notify(self, key, title, body, icon, sound=None):
+    def notify(self, key, title, body, icon, sound=None, row=None):
         if not self.proxy:
             return
         hints = {'desktop-entry': GLib.Variant('s', 'agent-tray')}
-        if SOUND and sound and os.path.exists(sound_path(sound)):
+        if SETTINGS['sound'] and sound and os.path.exists(sound_path(sound)):
             hints['sound-file'] = GLib.Variant('s', sound_path(sound))
         else:
             hints['suppress-sound'] = GLib.Variant('b', True)
+        button = 'Show session' if row else 'Open Agent Tray'
         args = GLib.Variant('(susssasa{sv}i)', ('Agent Tray', self.ids.get(key, 0), icon, title, body,
-                                                ['default', 'Open Agent Tray', 'dash', 'Open Agent Tray'],
-                                                hints, -1))
+                                                ['default', button, 'dash', button], hints, -1))
         print(time.strftime('%H:%M:%S'), 'popup:', title, '|', body, file=sys.stderr, flush=True)
-        self.proxy.call('Notify', args, Gio.DBusCallFlags.NONE, -1, None, self._sent, key)
+        target = (row['key'], row['sid']) if row else None
+        self.proxy.call('Notify', args, Gio.DBusCallFlags.NONE, -1, None, self._sent, (key, target))
 
-    def _sent(self, proxy, res, key):
+    def _sent(self, proxy, res, key_target):
+        key, target = key_target
         try:
-            self.ids[key] = proxy.call_finish(res)[0]
+            nid = proxy.call_finish(res)[0]
         except GLib.Error as e:
             print('notify failed:', e.message, file=sys.stderr)
+            return
+        old = self.ids.get(key)
+        if old != nid:                   # a closed popup can't be replaced, so it got a new id: forget the old one
+            self.target.pop(old, None)
+        self.ids[key], self.target[nid] = nid, target
 
     def _signal(self, _proxy, _sender, signal, params):
-        if signal == 'ActionInvoked' and params[0] in self.ids.values():
-            self.on_action()
+        if signal == 'ActivationToken':
+            self.token = params.unpack()
+        elif signal == 'ActionInvoked' and params[0] in self.target:
+            nid = params[0]
+            token = self.token[1] if self.token and self.token[0] == nid else None
+            self.token = None
+            self.on_action(self.target[nid], token)
+
+
+def set_activation_token(token):
+    """Lets the next present() raise the window on Wayland; GTK3 has no Python API for the token."""
+    display = Gdk.Display.get_default()
+    if display.__gtype__.name != 'GdkWaylandDisplay':
+        return
+    try:
+        get_ptr = ctypes.pythonapi.PyCapsule_GetPointer
+        get_ptr.restype, get_ptr.argtypes = ctypes.c_void_p, [ctypes.py_object, ctypes.c_char_p]
+        gdk = ctypes.CDLL('libgdk-3.so.0')
+        gdk.gdk_wayland_display_set_startup_notification_id.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        gdk.gdk_wayland_display_set_startup_notification_id(get_ptr(display.__gpointer__, None), token.encode())
+    except (OSError, AttributeError, ValueError) as e:
+        print('activation token not used:', e, file=sys.stderr)
 
 
 class Animator:
@@ -1601,6 +1659,8 @@ button.tab { background-image: none; background-color: transparent; border: none
 button.tab.shown { color: #F2F2F2; }
 button.tab.focused { color: #FFFFFF; font-weight: 700; box-shadow: inset 0 -2px #E0784F; }
 .tabbox:hover { background-color: #161616; }
+.tabbox.drop-before { box-shadow: inset 3px 0 #E0784F; } .tabbox.drop-after { box-shadow: inset -3px 0 #E0784F; }
+.panehead.drop-here { background-color: #2A1A12; }
 .panehead { background-color: #0F0F0F; border-bottom: 1px solid #1C1C1C; }
 .changes { border-left: 1px solid #1C1C1C; }
 .changes list row { border-radius: 8px; padding: 4px 6px; }
@@ -1974,6 +2034,11 @@ def session_repos(work, start, dirs=()):
     return repos, next((r for r in (*first, *repos) if r), start)
 
 
+def filter_changes(rows, names, query):
+    """The changed files whose shown path (names: lower-cased, same order as rows) contains query."""
+    return [r for r, n in zip(rows, names) if query in n] if query else rows
+
+
 class ChangesPanel(Gtk.Box):
     """Right-hand panel: files changed in the focused session's git repo, and one file's diff. Read-only."""
 
@@ -1992,6 +2057,7 @@ class ChangesPanel(Gtk.Box):
         self.status = None               # the followed session's status, to spot a finished turn
         self.info = {}
         self.rows, self._sig, self._paths = [], None, []
+        self.visible, self._names = [], []   # rows matching the filter box; lower-cased shown paths of self.rows
         self.open = None                 # row shown in the diff view
         self._diff = None
         self.title = _lbl('name', ellipsize=Pango.EllipsizeMode.END, hexpand=True)
@@ -2013,7 +2079,10 @@ class ChangesPanel(Gtk.Box):
         sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
         sw.add(_box(self.list, self.more, vertical=True))
         self.stack.add_named(_box(self.msg, vertical=True), 'msg')
-        page = _box(self.summary, vertical=True, spacing=6)
+        self.filter = Gtk.SearchEntry(placeholder_text='Filter files')
+        self.filter.connect('search-changed', lambda *_: self._sig is not None and self._show_list(self.rows))
+        self.filter.connect('stop-search', lambda e: e.set_text(''))      # Esc
+        page = _box(self.filter, self.summary, vertical=True, spacing=6)
         page.pack_start(sw, True, True, 0)
         self.stack.add_named(page, 'list')
         self.file = _lbl('name', ellipsize=Pango.EllipsizeMode.MIDDLE, hexpand=True)
@@ -2051,6 +2120,7 @@ class ChangesPanel(Gtk.Box):
             self.cancel, self.running = Gio.Cancellable(), False
             self.top, self.info, self.again, self.stalled = None, {}, False, False
             self._message('Loading…')        # never leave another repo's files (or diff) clickable
+            self.filter.set_text('')         # another folder: an old filter must not hide its files
             self.refresh(True)
         elif status != self.status:          # e.g. busy -> idle: the agent just finished a turn
             self.status = status
@@ -2225,7 +2295,7 @@ class ChangesPanel(Gtk.Box):
     # ---- list and diff
 
     def _message(self, text):
-        self.rows, self._sig = [], None
+        self.rows, self._sig, self.visible = [], None, []
         self.open = self._diff = None
         self.title.set_tooltip_text(show_path(os.fsencode(self.top or self.cwd or '')) or None)
         _set(self.title, esc(show_path(os.fsencode(os.path.basename((self.top or self.cwd or '').rstrip('/'))))
@@ -2241,22 +2311,28 @@ class ChangesPanel(Gtk.Box):
         self.title.set_tooltip_text(show_path(os.fsencode(self.top)))
         _set(self.title, f'{esc(show_path(os.fsencode(os.path.basename(self.top.rstrip("/")))))}  <span foreground="#8A8A8A">'
                          f'{esc(branch)}{sync}</span>')
-        sig = tuple((r['code'], r['path'], r['orig'], r['add'], r['dele']) for r in rows)
-        if sig != self._sig:             # rebuilding resets scrolling; only when the list really changed
-            self._sig, self.rows = sig, rows
+        query = self.filter.get_text().strip().lower()
+        files = tuple((r['code'], r['path'], r['orig'], r['add'], r['dele']) for r in rows)
+        if files != (self._sig or (None, None))[1]:
+            self.rows, self._names = rows, [show_path(r['path']).lower() for r in rows]
+        sig = (query, files)
+        if sig != self._sig:             # rebuilding resets scrolling; only when the list or filter changed
+            self._sig = sig
+            self.visible = shown = filter_changes(self.rows, self._names, query)
             for c in self.list.get_children():
                 c.destroy()
-            for r in rows[:CHANGES_MAX]:
+            for r in shown[:CHANGES_MAX]:
                 self.list.add(self._row(r))
             self.list.show_all()
-            extra = len(rows) - CHANGES_MAX
+            extra = len(shown) - CHANGES_MAX
             self.more.set_visible(extra > 0)
             _set(self.more, f'and {extra} more')
-            add = sum(r['add'] or 0 for r in rows)
-            dele = sum(r['dele'] or 0 for r in rows)
-            _set(self.summary, f'{len(rows)} file{"s" * (len(rows) != 1)} changed  '
-                               f'<span foreground="#4ADE80">+{add}</span> <span foreground="#F87171">−{dele}</span>'
-                 if rows else 'No changes.')
+            add = sum(r['add'] or 0 for r in shown)
+            dele = sum(r['dele'] or 0 for r in shown)
+            counts = f'  <span foreground="#4ADE80">+{add}</span> <span foreground="#F87171">−{dele}</span>'
+            _set(self.summary, 'No changes.' if not rows else 'No files match.' if not shown else
+                 f'{len(shown)} of {len(rows)} file{"s" * (len(rows) != 1)}{counts}' if query else
+                 f'{len(rows)} file{"s" * (len(rows) != 1)} changed{counts}')
         self.stack.set_visible_child_name('diff' if self.open else 'list')
 
     def _row(self, r):
@@ -2280,11 +2356,11 @@ class ChangesPanel(Gtk.Box):
 
     def _on_row(self, _lb, row):
         i = row.get_index()
-        if 0 <= i < len(self.rows) and self.top:
-            self.open, self._diff = self.rows[i], None
+        if 0 <= i < len(self.visible) and self.top:
+            self.open, self._diff = self.visible[i], None
             self.diff_sw.get_vadjustment().set_value(0)     # a new file starts at its top
             self.view.get_buffer().set_text('')              # don't show the last file's diff meanwhile
-            self._load_diff(self.rows[i])
+            self._load_diff(self.open)
             self.stack.set_visible_child_name('diff')
 
     def _close_diff(self):
@@ -2345,11 +2421,35 @@ def _load_pref(key, default):
         return default
 
 
+def load_settings(raw):
+    """Preferences from prefs.json values: each bad or out-of-range value falls back to its default alone;
+    warn >= full puts both back to the defaults."""
+    raw = raw if isinstance(raw, dict) else {}
+    out = dict(SETTINGS_DEFAULT)
+    if isinstance(raw.get('sound'), bool):
+        out['sound'] = raw['sound']
+    for key, lo, hi in (('ctx_warn', 50, 98), ('ctx_full', 51, 99)):     # the Preferences spin ranges
+        v = raw.get(key)
+        if type(v) is int and lo <= v <= hi:
+            out[key] = v
+    if out['ctx_warn'] >= out['ctx_full']:
+        out['ctx_warn'], out['ctx_full'] = SETTINGS_DEFAULT['ctx_warn'], SETTINGS_DEFAULT['ctx_full']
+    font = raw.get('term_font')
+    if isinstance(font, str) and 0 < Pango.FontDescription.from_string(font).get_size() <= 72 * Pango.SCALE:
+        out['term_font'] = font
+    colour = raw.get('question_bg')
+    if isinstance(colour, str) and re.fullmatch(r'#[0-9A-Fa-f]{6}', colour):
+        out['question_bg'] = colour
+    return out
+
+
 def _save_pref(key, value):
     try:
         with open(PREFS) as f:
             prefs = json.load(f)
     except (OSError, ValueError):
+        prefs = {}
+    if not isinstance(prefs, dict):      # hand-edited into something else: start over
         prefs = {}
     prefs[key] = value
     try:
@@ -2374,11 +2474,33 @@ def _section(title):
 SIDEBAR_W = 300
 HAVE_TERMS = bool(Vte and TMUX)     # embedded terminals need Vte and tmux; otherwise sessions open in gnome-terminal
 TERM_FG, TERM_BG = '#E6E6E6', '#0B0B0B'
-QUESTION_BG = '#3B6FB6'      # Claude Code's "your message" bar (greys 236/237) is hard to see on black
+FONT_STEP, FONT_MIN, FONT_MAX = 1.1, 0.5, 3.0
 
 
-def term_palette():
-    """VTE's default 256 colours (xterm values), with greys 236/237 tinted blue."""
+def zoom_scale(scale, step):
+    """Terminal font scale after zooming in (+1), out (-1) or back to 100% (0)."""
+    return 1.0 if step == 0 else round(min(FONT_MAX, max(FONT_MIN, scale * FONT_STEP ** step)), 2)
+
+
+def cycle(items, current, step):
+    """The item step places away from current, wrapping; the first (or last) if current isn't in items."""
+    if not items:
+        return None
+    if current not in items:
+        return items[0 if step > 0 else -1]
+    return items[(items.index(current) + step) % len(items)]
+
+
+def term_colors(question_bg):
+    """Foreground, background and 256-colour palette for the app's terminals."""
+    fg, bg = Gdk.RGBA(), Gdk.RGBA()
+    fg.parse(TERM_FG)
+    bg.parse(TERM_BG)
+    return fg, bg, term_palette(question_bg)
+
+
+def term_palette(question_bg):
+    """VTE's default 256 colours (xterm values), with greys 236/237 (Claude Code's message bar) = question_bg."""
     out = []
     for i in range(256):
         if i < 16:                       # bit 1/2/4 = red/green/blue; 8-15 are 0x3F brighter
@@ -2389,7 +2511,7 @@ def term_palette():
         else:
             rgb = (8 + (i - 232) * 10,) * 3
         c = Gdk.RGBA()
-        c.parse(QUESTION_BG if i in (236, 237) else '#%02X%02X%02X' % rgb)
+        c.parse(question_bg if i in (236, 237) else '#%02X%02X%02X' % rgb)
         out.append(c)
     return out
 
@@ -2415,6 +2537,55 @@ def fit_slots(shown, n, names, focused=None):
     return [x or next(spare, None) for x in out]
 
 
+TAB_TARGET = Gtk.TargetEntry.new('agent-tray-session', Gtk.TargetFlags.SAME_APP, 0)   # a dragged tab: its name
+
+
+def drop_index(centres, x):
+    """Where a dragged tab lands among the other tabs (their centres, left to right): before the first one right of x."""
+    return sum(c < x for c in centres)
+
+
+def drop_slot(shown, i, name):
+    """Split slots after dropping `name` on slot i: it swaps places if it's already on screen, else replaces slot i."""
+    out = list(shown)
+    if name in out:
+        out[out.index(name)] = out[i]
+    out[i] = name
+    return out
+
+
+COPY_NAV = {Gdk.KEY_Up, Gdk.KEY_Down, Gdk.KEY_Left, Gdk.KEY_Right, Gdk.KEY_Page_Up, Gdk.KEY_Page_Down,
+            Gdk.KEY_Home, Gdk.KEY_End}
+
+
+def copy_mode_action(in_mode, selected, mods, key):
+    """What a key does while the pane may be in tmux copy mode: 'copy' the selection to the clipboard, send it to
+    'tmux' (extend / scroll / Esc), 'cancel' copy mode then pass it to the agent, 'vte' (Ctrl+Shift+C, nothing
+    selected in tmux: copy VTE's Shift+drag selection, stay in copy mode), or 'pass' (not in copy mode)."""
+    C, S = Gdk.ModifierType.CONTROL_MASK, Gdk.ModifierType.SHIFT_MASK
+    if not in_mode:
+        return 'pass'
+    if key == Gdk.KEY_Escape and not mods:
+        return 'tmux'                    # leaves copy mode; never reaches the agent (Esc would interrupt it)
+    if selected:
+        if key == Gdk.KEY_c and mods in (C, C | S) or key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and not mods:
+            return 'copy'
+        if key in COPY_NAV and not mods:
+            return 'tmux'
+    elif key == Gdk.KEY_c and mods == C | S:
+        return 'vte'                     # copy a Shift+drag selection without leaving the scrolled view
+    elif key in (Gdk.KEY_Page_Up, Gdk.KEY_Page_Down) and not mods:
+        return 'tmux'
+    return 'cancel'
+
+
+COPY_PREFIX = 'agent-tray-copy'        # tmux names our copies agent-tray-copy0, 1, ... (never a user's buffer)
+
+
+def set_clipboard(text):
+    Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(text, -1)
+
+
 class Term:
     """An open tab: one tmux session shown by one Vte (a tmux client). The Vte moves between split slots."""
 
@@ -2425,15 +2596,16 @@ class Term:
         self.resumed = 0.0               # snapshots older than a Resume still show the pane dead; ignore those
         self.title = os.path.basename(cwd.rstrip('/')) or name
         v = self.vte = Vte.Terminal(hexpand=True, vexpand=True)
-        v.set_font(Pango.FontDescription('Monospace 11'))
+        v.set_font(Pango.FontDescription.from_string(SETTINGS['term_font']))
+        v.set_font_scale(ws.font_scale)
         v.set_scrollback_lines(0)            # tmux keeps the history; the mouse wheel scrolls it
         v.set_mouse_autohide(True)
-        fg, bg = Gdk.RGBA(), Gdk.RGBA()
-        fg.parse(TERM_FG)
-        bg.parse(TERM_BG)
-        v.set_colors(fg, bg, term_palette())
+        v.set_colors(*ws.term_style)
         v.connect('key-press-event', self._on_key)
-        v.connect('focus-in-event', lambda *_: ws.focus(self) or False)
+        self.maybe_mode = True           # pane may be in tmux copy mode (selecting / scrolled); checked on next key
+        v.connect('button-press-event', self._on_mouse)
+        v.connect('scroll-event', self._on_scroll)
+        v.connect('focus-in-event', lambda *_: setattr(self, 'maybe_mode', True) or ws.focus(self) or False)
         v.connect('child-exited', lambda *_: ws.close_tab(self, kill=False))   # its tmux session is gone
         env = [f'{k}={val}' for k, val in os.environ.items() if k not in ('TMUX', 'TMUX_PANE')]
         v.spawn_async(Vte.PtyFlags.DEFAULT, HOME,
@@ -2451,6 +2623,12 @@ class Term:
         # Split views: the same name and × above the pane itself (shown by Workspace._layout).
         self.hlabel, self.hbtn, self.head = self._title(xalign=0)
         _cls(self.head, 'panehead')
+        for b in (self.btn, self.hbtn):           # drag the name: reorder tabs, or move it to another pane
+            b.drag_source_set(Gdk.ModifierType.BUTTON1_MASK, [TAB_TARGET], Gdk.DragAction.MOVE)
+            b.connect('drag-begin', lambda *_: setattr(ws, 'dragging', name))
+            b.connect('drag-end', lambda *_: setattr(ws, 'dragging', None))
+            b.connect('drag-data-get', lambda _b, _c, data, *_: data.set(data.get_target(), 8, name.encode()))
+        ws.pane_drop_target(self.head, lambda: ws.shown.index(name) if name in ws.shown else None)
         self.box = _box(self.head, self.bar, vertical=True)
         self.box.pack_start(v, True, True, 0)
         self.refresh()
@@ -2464,10 +2642,18 @@ class Term:
         close = _cls(_icon_btn('window-close-symbolic', 'Close: end the session or keep it running',
                                lambda _b: self.ws.ask_close(self)), 'close')
         close.set_valign(Gtk.Align.CENTER)       # not stretched to the row height, so the ring stays a circle
+        for w in (btn, close):                    # middle-click (wheel press) on the name or × closes, like ×
+            w.connect('button-release-event', self._on_middle)
         box = Gtk.Box()
         box.pack_start(btn, False, True, 0)       # may shrink (name ellipsizes); × stays right after it
         box.pack_start(close, False, False, 0)
         return label, btn, box
+
+    def _on_middle(self, w, e):
+        if e.button != 2 or not (0 <= e.x < e.window.get_width() and 0 <= e.y < e.window.get_height()):
+            return False                 # released off the button: cancelled, like a normal click
+        self.ws.ask_close(self)
+        return True
 
     def _spawned(self, _v, pid, err, *_):
         if err:
@@ -2476,12 +2662,51 @@ class Term:
     def _on_key(self, v, e):
         mods = e.state & Gtk.accelerator_get_default_mod_mask()
         key = Gdk.keyval_to_lower(e.keyval)
+        if self.maybe_mode and not e.is_modifier:    # Ctrl / Shift alone must not drop the selection
+            target = tmux_target(self.name)
+            in_mode, selected = ((tmux('display', '-p', '-t', target, '#{pane_in_mode} #{selection_present}')
+                                  or '').split() + ['0', '0'])[:2]
+            act = copy_mode_action(in_mode == '1', selected == '1', mods, key)
+            if act == 'copy':
+                self._copy_selection(target)
+                self.maybe_mode = False
+                return True
+            if act == 'vte':                 # Ctrl+Shift+C, nothing selected in tmux: Shift+drag text, stay scrolled
+                return self._on_term_key(v, mods, key)
+            if act == 'tmux':
+                return False                 # VTE sends it on to tmux copy mode (extend, scroll, Esc)
+            if act == 'cancel':
+                tmux('send', '-t', target, '-X', 'cancel')
+            self.maybe_mode = False          # out of copy mode now: handle the key as usual
+        return self._on_term_key(v, mods, key)
+
+    @staticmethod
+    def _copy_selection(target):
+        """tmux selection -> clipboard. Only a buffer this copy made counts: an empty selection makes none, and
+        show-buffer would return an older copy (maybe from another session or client)."""
+        def ours():
+            out = tmux('list-buffers', '-F', '#{buffer_name}')
+            return None if out is None else {n for n in out.splitlines() if n.startswith(COPY_PREFIX)}
+        before = ours()
+        if before is None:
+            return
+        tmux('send', '-t', target, '-X', 'copy-selection-and-cancel', COPY_PREFIX)
+        new = (ours() or before) - before
+        if new:
+            name = new.pop()
+            text = tmux('show-buffer', '-b', name)
+            tmux('delete-buffer', '-b', name)        # don't pile up copies in the shared server
+            if text:
+                set_clipboard(text)
+
+    def _on_term_key(self, v, mods, key):
         if mods == Gdk.ModifierType.SHIFT_MASK and key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
             v.feed_child(b'\x1b\r')          # Shift+Enter: new line in Claude Code / Codex (same as Alt+Enter)
             return True
         if mods == Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK:
             if key == Gdk.KEY_c:
-                v.copy_clipboard_format(Vte.Format.TEXT)
+                if v.get_has_selection():        # nothing selected: keep the clipboard as it is
+                    v.copy_clipboard_format(Vte.Format.TEXT)
             elif key == Gdk.KEY_v:
                 v.paste_clipboard()
             elif key == Gdk.KEY_w:
@@ -2490,6 +2715,28 @@ class Term:
                 return False
             return True
         return False
+
+    def _on_mouse(self, v, e):
+        # Drags go to tmux, whose selection can scroll into the history; Ctrl+Shift+C copies it (_on_key).
+        if e.state & Gdk.ModifierType.SHIFT_MASK:
+            return False                     # Shift+drag: VTE's own selection (screen only), for full-screen apps
+        if e.button == 1:
+            v.unselect_all()                 # an old Shift+drag selection must not win over the new tmux one
+            self.maybe_mode = True
+        elif e.button == 2 and e.type == Gdk.EventType.BUTTON_PRESS:
+            e.state |= Gdk.ModifierType.SHIFT_MASK   # VTE pastes PRIMARY (text selected in other apps)
+        return False
+
+    def _on_scroll(self, _v, e):
+        if not e.state & Gdk.ModifierType.CONTROL_MASK:
+            self.maybe_mode = True
+            return False                     # plain wheel: tmux scrolls the history
+        if e.direction == Gdk.ScrollDirection.SMOOTH:
+            dy = e.get_scroll_deltas()[2]
+        else:
+            dy = {Gdk.ScrollDirection.UP: -1, Gdk.ScrollDirection.DOWN: 1}.get(e.direction, 0)
+        self.ws.zoom_wheel(dy)
+        return True
 
     def set_dead(self, dead):
         if dead != self.dead:
@@ -2529,6 +2776,80 @@ class Term:
         _set(self.hlabel, text)
 
 
+def rgba_hex(c):
+    return '#%02X%02X%02X' % tuple(round(x * 255) for x in (c.red, c.green, c.blue))
+
+
+class Prefs(Gtk.Dialog):
+    """Preferences: each change is applied and saved at once (no OK / Cancel). One instance, hidden on close."""
+
+    def __init__(self, app):
+        super().__init__(title='Agent Tray Preferences', resizable=False)
+        self.app = app
+        self.add_button('Close', Gtk.ResponseType.CLOSE)
+        self.connect('response', lambda *_: self._close())
+        self.connect('delete-event', lambda *_: self._close() or True)
+        S = SETTINGS
+        sound = Gtk.Switch(active=S['sound'], halign=Gtk.Align.START)
+        self.warn = Gtk.SpinButton.new_with_range(50, S['ctx_full'] - 1, 1)
+        self.full = Gtk.SpinButton.new_with_range(S['ctx_warn'] + 1, 99, 1)
+        self.warn.set_value(S['ctx_warn'])
+        self.full.set_value(S['ctx_full'])
+        font = Gtk.FontButton(font=S['term_font'], use_font=True)
+        font.set_filter_func(lambda family, _face: family.is_monospace())
+        rgba = Gdk.RGBA()
+        rgba.parse(S['question_bg'])
+        colour = Gtk.ColorButton(rgba=rgba)
+        help_ = _lbl('muted', label='A popup warns once per session at each level, and again after /compact.\n'
+                     'Lowering a level can warn several sessions at once.')
+        grid = Gtk.Grid(row_spacing=10, column_spacing=18, margin=18)
+        rows = (('Popup chime', sound), ('Warn when context is (% used)', self.warn),
+                ('Almost full at (% used)', self.full), (None, help_), ('Terminal font', font),
+                ('Your messages (colour)', colour))
+        for i, (text, widget) in enumerate(rows):
+            label = Gtk.Label(label=text or '', xalign=0)
+            grid.attach(label, 0, i, 1, 1)
+            grid.attach(widget, 1, i, 1, 1)
+            if widget in (font, colour) and not HAVE_TERMS:
+                for w in (label, widget):
+                    w.set_sensitive(False)
+                    w.set_tooltip_text('Needs the embedded terminals (gir1.2-vte-2.91 and tmux)')
+        self.get_content_area().add(grid)
+        # Connected after the initial values, so opening the window saves nothing.
+        sound.connect('notify::active', lambda w, _p: self._set('sound', w.get_active()))
+        self.warn.connect('value-changed', self._on_level)
+        self.full.connect('value-changed', self._on_level)
+        font.connect('font-set', self._on_font)
+        colour.connect('color-set', lambda w: self._set('question_bg', rgba_hex(w.get_rgba()), style=True))
+
+    def _set(self, key, value, style=False):
+        SETTINGS[key] = value
+        _save_pref(key, value)
+        if style:
+            self.app.win.apply_term_style()
+
+    def _on_font(self, button):
+        desc = Pango.FontDescription.from_string(button.get_font())
+        size = desc.get_size()
+        if not 0 < size <= 72 * Pango.SCALE:     # load_settings' limits: another size would not survive a restart
+            desc.set_size(min(size, 72 * Pango.SCALE) if size > 0 else
+                          Pango.FontDescription.from_string(SETTINGS_DEFAULT['term_font']).get_size())
+            button.set_font(desc.to_string())
+        self._set('term_font', desc.to_string(), style=True)
+
+    def _on_level(self, spin):
+        key = 'ctx_warn' if spin is self.warn else 'ctx_full'
+        self._set(key, spin.get_value_as_int())
+        # Keep warn < full; the current values already fit, so set_range never clamps (no handler loop).
+        self.warn.set_range(50, SETTINGS['ctx_full'] - 1)
+        self.full.set_range(SETTINGS['ctx_warn'] + 1, 99)
+
+    def _close(self):
+        self.warn.update()               # keep a number typed but not yet confirmed with Enter
+        self.full.update()
+        self.hide()
+
+
 class Workspace(Gtk.Window):
     """Main window: session list on the left, open sessions as tabs, shown one, side by side or 2×2."""
 
@@ -2542,6 +2863,10 @@ class Workspace(Gtk.Window):
         self.terms = {}                  # tmux session name -> Term, in tab order
         self.mode = _load_pref('split', 1)
         self.mode = self.mode if self.mode in (1, 2, 4) else 1
+        scale = _load_pref('font_scale', 1.0)
+        self.font_scale = scale if isinstance(scale, (int, float)) and FONT_MIN <= scale <= FONT_MAX else 1.0
+        self._wheel, self._zoom_save = 0.0, None
+        self.term_style = term_colors(SETTINGS['question_bg'])
         self.shown = [None] * self.mode  # split slot -> session name
         self.focused = None              # session of the terminal that last had keyboard focus
         self.preview = None              # key of a session running in another terminal, shown in the card
@@ -2554,6 +2879,14 @@ class Workspace(Gtk.Window):
 
         hb = Gtk.HeaderBar(title='Agent Tray', subtitle='Claude Code · Codex sessions', show_close_button=True)
         hb.pack_start(_icon_btn('view-refresh-symbolic', 'Refresh now', lambda *_: app.monitor.poke(force=True)))
+        menu = Gtk.Menu()
+        for label, cb in (('Preferences', app.show_prefs), ('About Agent Tray', app.show_about)):
+            item = Gtk.MenuItem(label=label)
+            item.connect('activate', cb)
+            menu.append(item)
+        menu.show_all()
+        hb.pack_end(Gtk.MenuButton(image=Gtk.Image.new_from_icon_name('open-menu-symbolic', Gtk.IconSize.BUTTON),
+                                   popup=menu, tooltip_text='Menu', focus_on_click=False))   # first: rightmost
         group = None
         for m, icon, tip in ((4, 'view-grid-symbolic', 'Four sessions in a grid'),
                              (2, 'view-dual-symbolic', 'Two sessions side by side'),
@@ -2623,6 +2956,13 @@ class Workspace(Gtk.Window):
         side_sw.add(side)
 
         self.tabs = Gtk.Box(spacing=4)
+        self.dragging = None             # name of the tab being dragged (for the drop marker)
+        self._order_saved = None         # tab order last written to tmux (@order)
+        self.tabs.drag_dest_set(Gtk.DestDefaults.ALL, [TAB_TARGET], Gdk.DragAction.MOVE)
+        self.tabs.connect('drag-motion', lambda _w, _c, x, _y, _t: self._drop_marker(x) or False)
+        self.tabs.connect('drag-leave', lambda *_: self._drop_marker(None))
+        self.tabs.connect('drag-data-received',
+                          lambda _w, _c, x, _y, data, *_: self._drop_tab(data.get_data().decode('utf-8', 'replace'), x))
         tabs_sw = Gtk.ScrolledWindow(vscrollbar_policy=Gtk.PolicyType.NEVER)
         tabs_sw.add(self.tabs)
         self.card = Card(app._end_from_card, self.open_row)
@@ -2776,6 +3116,7 @@ class Workspace(Gtk.Window):
             self._layout()
         self.terms[name].vte.grab_focus()    # its focus-in makes it the focused session
         self.focus(self.terms[name])
+        self._save_order()                   # every tab the user opens comes through here (startup ones don't)
 
     def focus(self, t):
         if t.name != self.focused or self.preview:
@@ -2823,6 +3164,67 @@ class Workspace(Gtk.Window):
         self._layout()
         self._update_card()
 
+    def move_tab(self, name, k):
+        """Puts tab `name` at position k (clamped); Alt+1..9 and Ctrl+PgUp/PgDn follow list(self.terms)."""
+        names = list(self.terms)
+        if name not in names:            # closed while it was being dragged
+            return
+        names.remove(name)
+        names.insert(max(0, min(k, len(names))), name)
+        if names == list(self.terms):
+            return
+        self.terms = {n: self.terms[n] for n in names}
+        self.tabs.reorder_child(self.terms[name].tab, names.index(name))
+        self._save_order()
+
+    def _tab_drop_index(self, name, x):
+        centres = []
+        for n, t in self.terms.items():
+            if n != name:
+                tx, _ty = t.tab.translate_coordinates(self.tabs, 0, 0) or (0, 0)
+                centres.append(tx + t.tab.get_allocated_width() / 2)
+        return drop_index(centres, x)
+
+    def _drop_tab(self, name, x):
+        self._drop_marker(None)
+        self.move_tab(name, self._tab_drop_index(name, x))
+
+    def _drop_marker(self, x):
+        """Accent bar where the dragged tab would land; None (or no change) clears it."""
+        for t in self.terms.values():
+            for c in ('drop-before', 'drop-after'):
+                t.tab.get_style_context().remove_class(c)
+        name = self.dragging
+        if x is None or name not in self.terms:
+            return
+        others = [t for n, t in self.terms.items() if n != name]
+        k = self._tab_drop_index(name, x)
+        if not others or list(self.terms).index(name) == k:
+            return                       # it would stay where it is
+        t, cls = (others[k], 'drop-before') if k < len(others) else (others[-1], 'drop-after')
+        t.tab.get_style_context().add_class(cls)
+
+    def pane_drop_target(self, w, slot):
+        """A split pane's title bar or empty slot accepts a dragged tab; slot() gives its index at drop time."""
+        w.drag_dest_set(Gtk.DestDefaults.ALL, [TAB_TARGET], Gdk.DragAction.MOVE)
+        w.connect('drag-data-received',
+                  lambda _w, _c, _x, _y, data, *_: self.drop_on_slot(data.get_data().decode('utf-8', 'replace'), slot()))
+        return w
+
+    def drop_on_slot(self, name, i):
+        if name not in self.terms or i is None or not 0 <= i < len(self.shown):
+            return
+        self.shown = drop_slot(self.shown, i, name)
+        self._layout()
+        self.show_session(name)
+
+    def _save_order(self):
+        names = list(self.terms)
+        if names != self._order_saved:   # kept on the tmux session, so it outlives the app (not the server)
+            for i, n in enumerate(names):
+                tmux('set-option', '-t', tmux_target(n), '@order', str(i))
+            self._order_saved = names
+
     def _on_mode(self, btn, m):
         if btn.get_active() and m != self.mode:
             self.mode = m
@@ -2846,7 +3248,9 @@ class Workspace(Gtk.Window):
                      'Until then, sessions open in a terminal window.')
         else:
             slots = [self.terms[n].box if n else
-                     _lbl('faint', label='Click a tab to show it here', halign=Gtk.Align.CENTER) for n in self.shown]
+                     self.pane_drop_target(_lbl('faint', label='Click or drag a tab here', halign=Gtk.Align.CENTER),
+                                           lambda i=i: i)
+                     for i, n in enumerate(self.shown)]
             w = (slots[0] if self.mode == 1 else self._paned(Gtk.Orientation.HORIZONTAL, *slots) if self.mode == 2 else
                  self._paned(Gtk.Orientation.VERTICAL, self._paned(Gtk.Orientation.HORIZONTAL, *slots[:2]),
                              self._paned(Gtk.Orientation.HORIZONTAL, *slots[2:])))
@@ -2885,7 +3289,9 @@ class Workspace(Gtk.Window):
     def update(self, snap, now):
         self.snap = snap
         if HAVE_TERMS:                   # sessions left running by an earlier run, and any created since
-            for name in sorted((snap.get('tmux') or {}).keys() - self._seen, key=lambda n: (len(n), n)):
+            panes = snap.get('tmux') or {}      # tabs from an earlier run come back in their saved order (@order)
+            for name in sorted(panes.keys() - self._seen,
+                               key=lambda n: (panes[n].get('order') is None, panes[n].get('order') or 0, len(n), n)):
                 self._add_tab(name)
         by_tmux = {r['tmux']: r for r in snap['live'] if r.get('tmux')}
         for name, t in self.terms.items():
@@ -2992,12 +3398,76 @@ class Workspace(Gtk.Window):
         self.empty.set_visible(not q and not self.lists['live'].get_children())
 
     def _on_key(self, _w, e):
-        # Ctrl+Shift+F, not Ctrl+F: the terminals need Ctrl+F (cursor forward in Claude Code and shells).
+        """Window shortcuts; runs before the focused terminal, so these keys never reach the agents."""
         mods = e.state & Gtk.accelerator_get_default_mod_mask()
-        if mods == Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK and Gdk.keyval_to_lower(e.keyval) == Gdk.KEY_f:
+        key = Gdk.keyval_to_lower(e.keyval)
+        C, CS = Gdk.ModifierType.CONTROL_MASK, Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK
+        if mods == CS and key == Gdk.KEY_f:      # not Ctrl+F: cursor forward in Claude Code and shells
             self.search.grab_focus()
-            return True
+        elif mods == CS and key == Gdk.KEY_a:
+            self.next_waiting()
+        elif mods == CS and key in (Gdk.KEY_Page_Down, Gdk.KEY_Page_Up) and self.focused in self.terms:
+            self.move_tab(self.focused, list(self.terms).index(self.focused) + (1 if key == Gdk.KEY_Page_Down else -1))
+        elif mods == C and key in (Gdk.KEY_Page_Down, Gdk.KEY_Page_Up):
+            name = cycle(list(self.terms), self.focused, 1 if key == Gdk.KEY_Page_Down else -1)
+            if name:
+                self.show_session(name)
+        elif mods == Gdk.ModifierType.MOD1_MASK and Gdk.KEY_1 <= e.keyval <= Gdk.KEY_9:
+            names, n = list(self.terms), e.keyval - Gdk.KEY_1
+            if names and (n == 8 or n < len(names)):     # Alt+9: the last tab
+                self.show_session(names[-1 if n == 8 else n])
+        elif mods in (C, CS) and key in (Gdk.KEY_plus, Gdk.KEY_equal, Gdk.KEY_KP_Add):
+            self.zoom(1)
+        elif mods == C and key in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract):   # not underscore: Ctrl+_ is undo
+            self.zoom(-1)
+        elif mods == C and key in (Gdk.KEY_0, Gdk.KEY_KP_0):
+            self.zoom(0)
+        else:
+            return False
+        return True
+
+    def next_waiting(self):
+        """Ctrl+Shift+A: the first session after the focused one (tray order, both agents) that waits for
+        permission; only sessions in this window's tmux, since the others can't be answered here."""
+        rows = [r for r in (self.snap or {}).get('live', []) if r.get('tmux')]
+        i = next((k for k, r in enumerate(rows) if r['tmux'] == self.focused), -1)
+        r = next((r for r in rows[i + 1:] + rows[:i + 1] if r['status'] == 'waiting'), None)
+        if r:
+            self.open_row(r)
+
+    def zoom(self, step):
+        scale = zoom_scale(self.font_scale, step)
+        if scale == self.font_scale:
+            return
+        self.font_scale = scale
+        for t in self.terms.values():
+            t.vte.set_font_scale(scale)
+        if self._zoom_save:
+            GLib.source_remove(self._zoom_save)
+        self._zoom_save = GLib.timeout_add_seconds(1, self._save_zoom)
+
+    def apply_term_style(self):
+        """Preferences' font and message colour on every open terminal; new tabs read them in Term.__init__."""
+        self.term_style = term_colors(SETTINGS['question_bg'])
+        font = Pango.FontDescription.from_string(SETTINGS['term_font'])
+        for t in self.terms.values():
+            t.vte.set_font(font)
+            t.vte.set_colors(*self.term_style)
+
+    def _save_zoom(self):
+        self._zoom_save = None
+        _save_pref('font_scale', self.font_scale)
         return False
+
+    def zoom_wheel(self, dy):
+        """Ctrl+wheel: one zoom step per wheel notch (smooth scrolling adds up to ±1 first)."""
+        if dy * self._wheel < 0:
+            self._wheel = 0.0            # direction changed
+        self._wheel += dy
+        while abs(self._wheel) >= 1:
+            step = 1 if self._wheel < 0 else -1      # wheel up zooms in
+            self._wheel += step
+            self.zoom(step)
 
     def _on_side(self, _lb, row, kind):
         keys = self._side_keys.get(kind) or []
@@ -3021,12 +3491,17 @@ class App:
         self._menu_sig = None
         self._prev = None                # pid -> row from the previous snapshot
         self._label_msg = self._label_timer = None
+        SETTINGS.update(load_settings({k: _load_pref(k, None) for k in SETTINGS_DEFAULT}))
+        if TMUX:
+            tmux_sync_conf()             # sessions from before an update reattach with this version's bindings
+        self.prefs = self.about = None   # the Preferences and About windows, made on first use
         # Warnings already sent survive restarts, so reopening the app never repeats them.
-        self._ctx_level = dict(_load_pref('ctx_warned', {}))     # 'agent:sid' -> 0 none, 1 warn, 2 full
-        self._limit_sent = set(_load_pref('limit_warned', []))  # 'slot:resets_at' popups already shown
+        warned, sent = _load_pref('ctx_warned', {}), _load_pref('limit_warned', [])
+        self._ctx_level = ({k: v for k, v in warned.items() if v in (1, 2)}     # 'agent:sid' -> 1 warn, 2 full
+                           if isinstance(warned, dict) else {})
+        self._limit_sent = {k for k in sent if isinstance(k, str)} if isinstance(sent, list) else set()
         self._write_icons()
-        if SOUND:
-            write_sounds()
+        write_sounds()                   # writes only missing files, so the chime is ready if turned on later
         apply_theme()
         self.ind = AI.Indicator.new('agent-tray', 'agent-tray-none-0',
                                     AI.IndicatorCategory.APPLICATION_STATUS)
@@ -3034,7 +3509,7 @@ class App:
         self.ind.set_title('Agent sessions')
         self.ind.set_status(AI.IndicatorStatus.ACTIVE)
         self.anim = Animator(self.ind)
-        self.notifier = Notifier(lambda: self.show_dashboard())
+        self.notifier = Notifier(self.show_popup)
         self.monitor = Monitor(lambda snap: GLib.idle_add(self.render, snap))
         self.win = Workspace(self)
         gapp.add_window(self.win)        # window app_id = APP_ID, so the dock groups it under our icon
@@ -3135,17 +3610,19 @@ class App:
             self._flash_label(msg)
 
     def _check_context(self, live, animate):
-        # Each level fires once per session; dropping below CTX_REARM (e.g. /compact) re-arms both.
+        # Each level fires once per session; dropping 10 points below the warn level (e.g. /compact) re-arms both.
         # Sessions nobody has used for WARN_ACTIVE_S stay quiet until they are used again.
         levels, msg, now = self._ctx_level, None, time.time()
+        warn, full = SETTINGS['ctx_warn'], SETTINGS['ctx_full']
         before = dict(levels)
         for r in live:
             key, used = f'{r["agent"]}:{r["sid"]}', min(r['ctx'] / r['window'], 1.0)
+            pct = min(r['ctx'] * 100 / r['window'], 100)     # exact for whole percents (used*100 isn't)
             old = levels.get(key, 0)
-            if used < CTX_REARM:
+            if pct < warn - 10:
                 levels.pop(key, None)
                 continue
-            new = max(old, 2 if used >= CTX_FULL else 1 if used >= CTX_WARN else 0)
+            new = max(old, 2 if pct >= full else 1 if pct >= warn else 0)
             if new > old and now - (r['last'] or 0) < WARN_ACTIVE_S:
                 levels[key] = new
                 self._notify_ctx(r, new, used)
@@ -3185,12 +3662,12 @@ class App:
         body = (f'{agent_label(r)} · {fmt_tok(r["ctx"])} of {fmt_tok(r["window"])} used · {tip} · '
                 f'{r["cwd"].replace(HOME, "~", 1)}')
         icon = os.path.join(CACHE_DIR, f'agent-tray-{"full" if full else "warn"}-4.svg')
-        self.notifier.notify(f'{r["sid"]}:ctx', title, body, icon, 'warn')
+        self.notifier.notify(f'{r["sid"]}:ctx', title, body, icon, 'warn', row=r)
 
     def _notify_waiting(self, r):
         self.notifier.notify(r['sid'], f'⏳ {r["name"]} needs attention',
                              f'{agent_label(r)} is waiting for your permission · {r["cwd"].replace(HOME, "~", 1)}',
-                             os.path.join(CACHE_DIR, 'agent-tray-warn-4.svg'), 'warn')
+                             os.path.join(CACHE_DIR, 'agent-tray-warn-4.svg'), 'warn', row=r)
 
     def _notify_done(self, old, r):
         # The turn start (hook / Codex) or the previous status change marks where the busy span began.
@@ -3203,7 +3680,7 @@ class App:
         dur = f'{int(took // 60)}m {int(took % 60):02d}s' if 60 <= took < 600 else fmt_dur(took)
         body = (f'{agent_label(r)} · Took {dur} · {short_model(r["model"])} · {left:.0%} context left · '
                 f'{r["cwd"].replace(HOME, "~", 1)}')
-        self.notifier.notify(r['sid'], title, body, os.path.join(CACHE_DIR, 'agent-tray-done-4.svg'), 'done')
+        self.notifier.notify(r['sid'], title, body, os.path.join(CACHE_DIR, 'agent-tray-done-4.svg'), 'done', row=r)
 
     def _gauge(self, key):
         g = self._gauges.get(key)
@@ -3300,6 +3777,7 @@ class App:
             add('Resume a past session', icon='document-open-recent-symbolic').set_submenu(sub)
         dash = add('Open Agent Tray…', self.show_dashboard, 'view-grid-symbolic')
         add('Refresh', lambda *_: self.monitor.poke(force=True), 'view-refresh-symbolic')
+        add('Preferences', self.show_prefs, 'preferences-system-symbolic')
         menu.append(Gtk.SeparatorMenuItem())
         add('Quit', lambda *_: self.gapp.quit(), 'application-exit-symbolic')
         menu.show_all()
@@ -3362,6 +3840,47 @@ class App:
     def show_row(self, r):
         self.show_dashboard()
         self.win.open_row(r)
+
+    def show_prefs(self, *_):
+        if not self.prefs:
+            self.prefs = Prefs(self)
+            self.prefs.show_all()
+        self.prefs.set_transient_for(self.win if self.win.get_visible() else None)
+        self.prefs.present_with_time(Gtk.get_current_event_time())     # the click's time lets Wayland raise it
+
+    def show_about(self, *_):
+        if not self.about:
+            self.about = self._make_about()
+        self.about.set_transient_for(self.win if self.win.get_visible() else None)
+        self.about.present_with_time(Gtk.get_current_event_time())
+
+    def _make_about(self):
+        d = Gtk.AboutDialog(program_name='Agent Tray', version=__version__, website=REPO_URL, website_label='GitHub',
+                            comments='Top-bar indicator and window for Claude Code and ChatGPT / Codex sessions.')
+        try:
+            d.set_logo(GdkPixbuf.Pixbuf.new_from_file_at_size(
+                os.path.join(os.path.dirname(os.path.realpath(__file__)), 'icons', 'agent-tray.svg'), 96, 96))
+        except GLib.Error:
+            pass                         # no logo; the dialog still works
+        d.connect('response', lambda dlg, _r: dlg.destroy())
+        d.connect('destroy', lambda _d: setattr(self, 'about', None))
+        return d
+
+    def show_popup(self, target, token):
+        """A popup's button: its session if it still runs (by key, else by sid after a Resume), else just the
+        window. Never resumes: an old popup in the message list must not start an agent."""
+        hidden = not self.win.get_visible()
+        if token:
+            set_activation_token(token)
+        key, sid = target or (None, None)
+        live = self.snap['live'] if self.snap else []
+        r = next((r for r in live if r['key'] == key), None) or next((r for r in live if sid and r['sid'] == sid), None)
+        if r:
+            self.show_row(r)
+        else:
+            self.show_dashboard()
+        if token and hidden:             # GTK3 spends the token only when presenting a window already shown
+            GLib.idle_add(lambda: self.win.present() or False)
 
 
 def main():
