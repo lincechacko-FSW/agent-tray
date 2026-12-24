@@ -117,7 +117,7 @@ Hover over a session to open its submenu:
 Open it from the app menu, the dock, or **Open Agent Tray…** in the icon menu.
 
 ```
-┌ sidebar ─────────────────┬ tabs: ● fix the parser ⓧ  ● write docs ⓧ ─────────── [details] [▣ ▥ ▦] ┐
+┌ sidebar ─────────────────┬ tabs: ● fix the parser ⓧ  ● write docs ⓧ ── [✎ changes] [details] [▣ ▥ ▦] ┐
 │ [Claude Code 3] [Codex 0]│ ┌ ● fix the parser ⓧ ──────────┐┌ ● write docs ⓧ ───────────────────────┐ │
 │ + New Claude Code session│ │ claude                       ││ claude                                │ │
 │ 🔍 Search sessions       │ │                              ││                                       │ │
@@ -129,7 +129,7 @@ Open it from the app menu, the dock, or **Open Agent Tray…** in the icon menu.
 │ ┌ card: model, context ┐ │ │                              ││                                       │ │
 │ │ tokens, time, ⏹ end  │ │ │                              ││                                       │ │
 │ └──────────────────────┘ │ └──────────────────────────────┘└───────────────────────────────────────┘ │
-└──────────────────────────┴─────────────────────────────────────────────────────────────────────────┘
+└──────────────────────────┴───────────────────────────────────────────────────────────────────────────┘
 ```
 
 - **Spaces:** the two buttons at the top of the sidebar switch between Claude Code and ChatGPT · Codex sessions, each with a live count.
@@ -142,6 +142,8 @@ Open it from the app menu, the dock, or **Open Agent Tray…** in the icon menu.
   - ChatGPT app threads have no terminal; clicking one brings up the ChatGPT app.
 - **+ New session** asks for a folder and starts `claude` (or `codex`) there in a new tab.
 - **Split view:** the three buttons at the top right show one session, two side by side, or four in a 2×2 grid. Clicking a tab puts it into the focused pane (or an empty one). In split views each pane has its own title bar with the session name and a red ⓧ right after it, so you close the pane you mean. Click a pane's name to type in it; the pane with the keyboard has an orange underline.
+- **Changes panel** (the ✎ button at the top right) on the right of the terminals: the files changed in the focused session's git repo, with + / − line counts, branch and ahead/behind. By default it's the repo Claude is working in now (else the start folder's); hover the title for its path. When a session has more than one repo (its start folder, folders added with `/add-dir`, and the folder Claude is in now), a ▾ button next to the title lists them: pick one to pin the panel to it for that session (the ▾ turns blue), or **Automatic** to follow Claude again. Click a file for its coloured diff; ← goes back. It's read-only (no staging or committing). It refreshes when you switch session, when the agent finishes a turn, every few seconds while the agent is busy, on ↻, and when you come back to the window; nothing runs while the panel or the window is closed. If git takes more than 10 s (a huge repo), it stops and waits for ↻. It starts open on screens 1600 px or wider. Like any git command, listing changes runs the repo's own clean filters (Git LFS, for example); repo-configured diff programs (textconv, external diff) and fsmonitor hooks are turned off.
+- **Your messages stand out**: the app's terminals show Claude Code's "your message" bar in blue instead of a grey that's almost black (only colours 236/237 of the 256-colour palette change).
 - **The card** at the bottom of the sidebar shows the focused session: model, context left, tokens, time, cost, and ⏹ **End session**. Hover the folder for the PID and where it runs. The ⓘ button hides it.
 - When a session's agent exits, its tab says **This session has ended** with **Resume** (restarts it in the same tab) and **Close tab**.
 
@@ -181,6 +183,7 @@ Without `tmux` or `gir1.2-vte-2.91`, the window still lists sessions, and openin
 - Python 3.10+ with PyGObject (GTK 3). Preinstalled on Ubuntu.
 - `gir1.2-ayatanaappindicator3-0.1`, `gir1.2-vte-2.91` and `tmux`. `install.sh` installs them.
 - `gnome-terminal`, used by **Open copy in terminal** in the icon menu.
+- `git`, for the Changes panel (optional; without it the panel says so).
 - A desktop notification service for popups (built into GNOME, KDE and most desktops).
 - At least one agent:
   - [Claude Code](https://docs.claude.com/en/docs/claude-code), with sessions in `~/.claude/`
@@ -223,6 +226,7 @@ Opening **Agent Tray** from the app menu or the dock while it's already running 
 | Find a session | Type in the search box above the sidebar lists (**Ctrl+Shift+F**); Esc clears it |
 | Resume an ended session | Click it under **Past sessions** (opens in a tab; type in the search box to find it), or icon menu, then **Resume a past session ▸** (opens a terminal window) |
 | Open a running session | Click it in the sidebar. Sessions from another terminal get **Open copy** (a forked copy) |
+| See what a session changed | ✎ at the top right of the window opens the **Changes** panel; click a file for its diff. ▾ next to its title switches between the session's repos |
 | Show 1, 2 or 4 sessions at once | The split buttons at the top right of the window |
 | Bring up the ChatGPT app | ↗ on a ChatGPT card, the **CHATGPT** menu header, or **Open the ChatGPT app** in a thread's submenu |
 | Open the project folder | 📁 on a card, or icon menu, then session, then **Open folder** |
@@ -349,7 +353,6 @@ This stops the app and removes the hooks, the dock pin, the menu and autostart e
 
 ## Roadmap
 
-- Git changes panel in the window (files changed by the focused session)
 - More agents (Gemini CLI, Aider…)
 - Support more terminals (Ptyxis, Konsole, xfce4-terminal, Kitty…) for **Open session**
 - `install.sh` support for `dnf` and `pacman`
