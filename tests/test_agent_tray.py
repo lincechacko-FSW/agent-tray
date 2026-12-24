@@ -2,6 +2,8 @@
 import importlib.util
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import time
 import types
@@ -141,8 +143,9 @@ class TmuxServerTest(unittest.TestCase):
     """The tmux helpers against a throwaway server (never the app's real one)."""
 
     def setUp(self):
-        self.saved = at.TMUX_SOCK, at.TMUX_CONF, at.TMUX_UNIT
+        self.saved = at.TMUX_SOCK, at.TMUX_CONF, at.TMUX_UNIT, at.CACHE_DIR
         self.dir = tempfile.mkdtemp()
+        at.CACHE_DIR = self.dir
         at.TMUX_SOCK, at.TMUX_UNIT = f'agent-tray-test-{os.getpid()}', f'agent-tray-tmux-test-{os.getpid()}'
         at.TMUX_CONF = os.path.join(self.dir, 'tmux.conf')
 
@@ -153,7 +156,7 @@ class TmuxServerTest(unittest.TestCase):
             os.remove(at.tmux_socket())
         except OSError:
             pass
-        at.TMUX_SOCK, at.TMUX_CONF, at.TMUX_UNIT = self.saved
+        at.TMUX_SOCK, at.TMUX_CONF, at.TMUX_UNIT, at.CACHE_DIR = self.saved
 
     def wait(self, cond):
         for _ in range(50):
@@ -162,6 +165,21 @@ class TmuxServerTest(unittest.TestCase):
                 return panes
             time.sleep(0.1)
         self.fail(f'timed out; panes: {at.tmux_panes()}')
+
+    def test_sync_conf_updates_a_running_server(self):
+        with open(at.TMUX_CONF, 'w') as f:
+            f.write('set -g mouse on\n')              # an older version's conf; tmux keeps its default drag binding
+        at.tmux('new-session', '-d', '-s', 'old', 'sleep 60')
+        self.assertIn('MouseDragEnd1Pane', at.tmux('list-keys', '-T', 'copy-mode'))
+        at.tmux_sync_conf()
+        self.assertNotIn('MouseDragEnd1Pane', at.tmux('list-keys', '-T', 'copy-mode'))
+        calls = []
+        with unittest.mock.patch.object(at, 'tmux', lambda *a: calls.append(a[0])):
+            at.tmux_sync_conf()                          # unchanged conf: no source-file
+            self.assertEqual(calls, [])
+            with unittest.mock.patch.object(at, 'TMUX_CONF', '/proc/agent-tray-no/tmux.conf'):
+                at.tmux_sync_conf()                      # unwritable: no exception, nothing sourced
+            self.assertEqual(calls, [])
 
     def test_new_dead_resume(self):
         name = at.tmux_new('claude', self.dir, ['sleep', '30'], sid=U)
@@ -481,24 +499,105 @@ class WindowHelpersTest(unittest.TestCase):
         at.Workspace.next_waiting(ws)
         self.assertEqual(len(opened), 4)              # waiting only in another terminal: nothing to jump to
 
-    def test_mouse_adds_shift_only_to_our_drags(self):
-        P, R, M = at.Gdk.EventType.BUTTON_PRESS, at.Gdk.EventType.BUTTON_RELEASE, at.Gdk.EventType.MOTION_NOTIFY
-        S, C, B1 = at.Gdk.ModifierType.SHIFT_MASK, at.Gdk.ModifierType.CONTROL_MASK, at.Gdk.ModifierType.BUTTON1_MASK
+    def test_mouse_leaves_drags_to_tmux(self):
+        P, S = at.Gdk.EventType.BUTTON_PRESS, at.Gdk.ModifierType.SHIFT_MASK
         t = at.Term.__new__(at.Term)
-        t._held = set()
-        v = types.SimpleNamespace(unselect_all=lambda: None)
+        t.maybe_mode = False
+        unselected = []
+        v = types.SimpleNamespace(unselect_all=lambda: unselected.append(1))
 
-        def shifted(type_, button=1, state=0):
-            e = types.SimpleNamespace(type=type_, button=button, state=state)
+        def press(button, state=0):
+            e = types.SimpleNamespace(type=P, button=button, state=state)
             t._on_mouse(v, e)
-            return bool(e.state & S)
-        self.assertEqual([shifted(M, state=B1), shifted(R)], [False, False])     # not our press
-        self.assertEqual([shifted(P), shifted(M, state=B1), shifted(R, state=B1)], [True, True, True])
-        self.assertFalse(shifted(M))
-        self.assertEqual([shifted(P, 3), shifted(P, state=C), shifted(R, state=C)], [False, False, False])
-        self.assertEqual([shifted(P, 2), shifted(R, 2)], [True, True])
-        shifted(P)                                    # its release is lost (grab broken mid-drag) ...
-        self.assertEqual([shifted(P, state=C), shifted(M, state=C | B1), shifted(R, state=C)], [False] * 3)   # ... Ctrl+drag still to tmux
+            return e.state
+        self.assertEqual((press(1), unselected, t.maybe_mode), (0, [1], True))   # tmux selects; old VTE one dropped
+        t.maybe_mode = False
+        self.assertEqual((press(1, S), unselected, t.maybe_mode), (S, [1], False))  # Shift+drag: VTE's own
+        self.assertEqual(press(2), S)                                            # middle click: VTE pastes PRIMARY
+        self.assertEqual(press(3), 0)
+
+    def test_copy_mode_actions(self):
+        G, C, S = at.Gdk, at.Gdk.ModifierType.CONTROL_MASK, at.Gdk.ModifierType.SHIFT_MASK
+        A = at.copy_mode_action
+        self.assertEqual(A(False, False, C | S, G.KEY_c), 'pass')
+        for mods, key in ((C | S, G.KEY_c), (C, G.KEY_c), (0, G.KEY_Return)):
+            self.assertEqual(A(True, True, mods, key), 'copy', (mods, key))
+        for mods, key in ((0, G.KEY_Down), (0, G.KEY_Up), (0, G.KEY_Page_Up), (0, G.KEY_End), (0, G.KEY_Escape)):
+            self.assertEqual(A(True, True, mods, key), 'tmux', (mods, key))
+        for mods, key in ((0, G.KEY_a), (C | S, G.KEY_v), (S, G.KEY_Return), (C, G.KEY_Down), (S, G.KEY_Up)):
+            self.assertEqual(A(True, True, mods, key), 'cancel', (mods, key))
+        # scrolled with nothing selected: PgUp/PgDn/Esc stay in tmux, everything else goes to the agent
+        self.assertEqual([A(True, False, 0, k) for k in (G.KEY_Page_Down, G.KEY_Escape, G.KEY_Up, G.KEY_Return)],
+                         ['tmux', 'tmux', 'cancel', 'cancel'])
+        self.assertEqual(A(True, False, C, G.KEY_c), 'cancel')                 # Ctrl+C interrupts as usual
+        self.assertEqual(A(True, False, C | S, G.KEY_c), 'vte')                # Shift+drag copy, stay scrolled
+
+    def test_copy_key_takes_the_tmux_selection(self):
+        G, C, S = at.Gdk, at.Gdk.ModifierType.CONTROL_MASK, at.Gdk.ModifierType.SHIFT_MASK
+        calls, clip = [], []
+        state = {'display': '1 1', 'buffers': ['buffer0'], 'adds': True}
+
+        def fake_tmux(*args):
+            calls.append(args[args.index('-X') + 1] if args[0] == 'send' else args[0])
+            if args[0] == 'display':
+                return state['display']
+            if args[0] == 'list-buffers':
+                return '\n'.join(state['buffers'])
+            if args[0] == 'send' and 'copy-selection-and-cancel' in args:
+                state['buffers'].insert(0, f'buffer{len(state["buffers"]) + 9}')  # another client copies meanwhile
+                if state['adds']:
+                    state['buffers'].insert(0, args[-1] + '0')
+            if args[0] == 'show-buffer':
+                return 'line 1\nline 2\n' if args[-1] == at.COPY_PREFIX + '0' else 'OLD or FOREIGN'
+            if args[0] == 'delete-buffer':
+                state['buffers'].remove(args[-1])
+            return ''
+        t = at.Term.__new__(at.Term)
+        t.name, t.maybe_mode = 'at-1', True
+        v = types.SimpleNamespace(get_has_selection=lambda: True, copy_clipboard_format=lambda f: clip.append('vte'))
+
+        def key(keyval, state_, modifier=False):
+            return t._on_key(v, types.SimpleNamespace(keyval=keyval, state=state_, is_modifier=modifier))
+        with unittest.mock.patch.object(at, 'tmux', fake_tmux), \
+                unittest.mock.patch.object(at, 'set_clipboard', clip.append):
+            key(G.KEY_Control_L, C, True)                                      # Ctrl alone: no query, no cancel
+            key(G.KEY_Shift_L, C | S, True)
+            self.assertEqual((calls, t.maybe_mode), ([], True))
+            self.assertTrue(key(G.KEY_C, C | S))
+            self.assertEqual((clip, state['buffers'], t.maybe_mode),
+                             (['line 1\nline 2\n'], ['buffer10', 'buffer0'], False))   # foreign copy left alone
+            clip.clear()
+            t.maybe_mode, state['adds'] = True, False                          # empty selection: tmux adds no buffer
+            self.assertTrue(key(G.KEY_C, C | S))
+            self.assertEqual(clip, [])                                         # never an older or foreign copy
+            self.assertEqual(len(state['buffers']), 3)                         # nothing deleted
+            t.maybe_mode, state['adds'] = True, True
+            with unittest.mock.patch.object(at, 'tmux', lambda *a: None if a[0] == 'list-buffers' else fake_tmux(*a)):
+                self.assertTrue(key(G.KEY_C, C | S))                           # tmux can't list buffers: copy nothing
+            self.assertEqual(clip, [])
+            state['buffers'] = ['buffer0']
+            self.assertTrue(key(G.KEY_C, C | S))                               # not in copy mode: VTE's selection
+            self.assertEqual(clip, ['vte'])
+            t.maybe_mode, state['display'] = True, '1 '                        # scrolled, nothing selected
+            calls.clear(), clip.clear()
+            self.assertTrue(key(G.KEY_C, C | S))                               # VTE copy, stays scrolled
+            self.assertEqual((calls, clip), (['display'], ['vte']))
+            t.maybe_mode = True
+            calls.clear()
+            self.assertFalse(key(G.KEY_a, 0))                                  # cancels copy mode, 'a' goes on
+            self.assertEqual((calls, t.maybe_mode), (['display', 'cancel'], False))
+
+
+class FilterChangesTest(unittest.TestCase):
+    def test_filter_by_shown_path(self):
+        rows = [{'path': p} for p in (b'src/gnss/Parser.c', b'tests/test_parser.py', b'README.md', b'docs/\xff.md')]
+        names = [at.show_path(r['path']).lower() for r in rows]
+        paths = lambda q: [r['path'] for r in at.filter_changes(rows, names, q)]
+        self.assertEqual(paths(''), [r['path'] for r in rows])
+        self.assertEqual(paths('parser'), [b'src/gnss/Parser.c', b'tests/test_parser.py'])     # any case
+        self.assertEqual(paths('gnss/'), [b'src/gnss/Parser.c'])                             # folder part
+        self.assertEqual(paths('\ufffd'), [b'docs/\xff.md'])                                 # as shown
+        self.assertEqual(paths('nothing'), [])
 
 
 class PopupTest(unittest.TestCase):
@@ -554,14 +653,97 @@ class PopupTest(unittest.TestCase):
 
 class PaletteTest(unittest.TestCase):
     def test_only_the_question_greys_change(self):
-        hexes = ['#%02X%02X%02X' % tuple(round(x * 255) for x in (c.red, c.green, c.blue)) for c in at.term_palette()]
+        hexes = ['#%02X%02X%02X' % tuple(round(x * 255) for x in (c.red, c.green, c.blue))
+                 for c in at.term_palette('#123456')]
         self.assertEqual(len(hexes), 256)
         # Values measured from VTE's own default palette.
         for i, want in {0: '#000000', 1: '#C00000', 7: '#C0C0C0', 8: '#3F3F3F', 9: '#FF3F3F', 15: '#FFFFFF',
-                        100: '#878700', 232: '#080808', 240: '#585858', 255: '#EEEEEE'}.items():
+                        100: '#878700', 232: '#080808', 235: '#262626', 238: '#444444', 240: '#585858',
+                        255: '#EEEEEE'}.items():
             self.assertEqual(hexes[i], want, i)
-        self.assertEqual(hexes[236], at.QUESTION_BG)
-        self.assertEqual(hexes[237], at.QUESTION_BG)
+        self.assertEqual((hexes[236], hexes[237]), ('#123456', '#123456'))
+
+
+class SettingsTest(unittest.TestCase):
+    D = at.SETTINGS_DEFAULT
+
+    def test_defaults_for_missing_or_broken_prefs(self):
+        for raw in ({}, None, [], 'x', {k: None for k in self.D}):
+            self.assertEqual(at.load_settings(raw), self.D)
+
+    def test_good_values_are_kept(self):
+        raw = {'sound': False, 'ctx_warn': 60, 'ctx_full': 90, 'term_font': 'DejaVu Sans Mono 13',
+               'question_bg': '#2f5597'}
+        self.assertEqual(at.load_settings(raw), raw)
+
+    def test_each_bad_value_falls_back_alone(self):
+        good = {'sound': False, 'ctx_warn': 60, 'ctx_full': 90, 'term_font': 'Mono 12', 'question_bg': '#112233'}
+        bad = {'sound': 'no', 'ctx_warn': True, 'ctx_full': 99.0, 'term_font': 'Monospace',
+               'question_bg': 'rgb(1,2,3)'}
+        for key, value in bad.items():
+            got = at.load_settings({**good, key: value})
+            self.assertEqual(got[key], self.D[key], key)
+            self.assertEqual({k: v for k, v in got.items() if k != key}, {k: v for k, v in good.items() if k != key})
+
+    def test_levels_stay_in_range_and_ordered(self):
+        L = at.load_settings
+        self.assertEqual((L({'ctx_warn': 49})['ctx_warn'], L({'ctx_warn': 99})['ctx_warn']), (80, 80))
+        self.assertEqual((L({'ctx_full': 50})['ctx_full'], L({'ctx_full': 100})['ctx_full']), (95, 95))
+        for warn, full in ((98, 99), (50, 51), (95, 99)):           # every pair the Preferences spins allow
+            got = L({'ctx_warn': warn, 'ctx_full': full})
+            self.assertEqual((got['ctx_warn'], got['ctx_full']), (warn, full))
+        self.assertEqual(L({'ctx_warn': 99, 'ctx_full': 99})['ctx_warn'], 80)
+        self.assertEqual(L({'term_font': 'Monospace 900'})['term_font'], 'Monospace 11')
+        self.assertEqual(L({'term_font': 'Monospace 72'})['term_font'], 'Monospace 72')
+        for warn, full in ((90, 90), (90, 85), (60, 51)):
+            got = L({'ctx_warn': warn, 'ctx_full': full})
+            self.assertEqual((got['ctx_warn'], got['ctx_full']), (80, 95), (warn, full))
+
+    def test_context_levels_follow_settings(self):
+        popups = []
+        app = types.SimpleNamespace(_ctx_level={}, _notify_ctx=lambda r, level, used: popups.append((r['sid'], level)),
+                                    anim=types.SimpleNamespace(play=lambda _a: None))
+
+        def poll(used):
+            r = {'agent': 'claude', 'sid': 's', 'ctx': used, 'window': 100, 'last': time.time(), 'name': 'n'}
+            at.App._check_context(app, [r], False)
+        with unittest.mock.patch.dict(at.SETTINGS, ctx_warn=60, ctx_full=70), \
+                unittest.mock.patch.object(at, '_save_pref', lambda *a: None):
+            for used in (55, 61, 65, 71, 51, 50, 62, 49, 62):
+                poll(used)
+        # 61 warns, 71 says full; 51 and 50 are not below 50, so 62 stays quiet; 49 re-arms, so 62 warns again
+        self.assertEqual(popups, [('s', 1), ('s', 2), ('s', 1)])
+        popups.clear()
+        app._ctx_level = {}
+        with unittest.mock.patch.dict(at.SETTINGS, ctx_warn=80, ctx_full=95), \
+                unittest.mock.patch.object(at, '_save_pref', lambda *a: None):
+            for used in (81, 70, 81):
+                poll(used)
+        self.assertEqual(popups, [('s', 1)])       # 70 is not below 80 - 10 (0.8 - 0.1 = 0.7000000000000001 in floats)
+
+    def test_font_size_is_clamped(self):
+        btn = types.SimpleNamespace(font=None, get_font=lambda: btn.font, set_font=lambda f: setattr(btn, 'font', f))
+        prefs = types.SimpleNamespace(_set=lambda k, v, style=False: saved.append(v))
+        for given, want in (('Monospace 14', 'Monospace 14'), ('Monospace 900', 'Monospace 72'),
+                            ('Monospace 0', 'Monospace 11')):
+            saved, btn.font = [], given
+            at.Prefs._on_font(prefs, btn)
+            self.assertEqual((saved, btn.font), ([want], want), given)
+
+    def test_version_flag_needs_no_display(self):
+        env = {k: v for k, v in os.environ.items() if k not in ('DISPLAY', 'WAYLAND_DISPLAY')}
+        p = subprocess.run([sys.executable, '-B', os.path.join(HERE, '..', 'agent_tray.py'), '--version'],
+                           env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual((p.returncode, p.stdout.strip()), (0, 'agent-tray ' + at.__version__))
+
+    def test_save_pref_recovers_from_a_non_dict_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'prefs.json')
+            with open(path, 'w') as f:
+                f.write('[1, 2]')
+            with unittest.mock.patch.object(at, 'PREFS', path):
+                at._save_pref('sound', False)
+                self.assertEqual(at._load_pref('sound', True), False)
 
 
 if __name__ == '__main__':

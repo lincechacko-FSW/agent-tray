@@ -45,8 +45,8 @@ Status is shown separately, by ⚡ busy / 💤 idle / ⏳ waiting in the menu an
   | Sessions busy | 🛰 A satellite orbits the sparkle in the busy agent's colour: 🟠 orange for Claude, 🟢 teal for ChatGPT, two satellites when both are busy | |
   | Session finishes a task | ✅ A green planet with a ✓ appears in a starburst ("mission complete") | `✓ poc-28 done` |
   | Session closed | 🌒 The sparkle sinks, greys out and fades | `✕ poc-28 closed` |
-  | Context 80% used | Amber icon with a big **!** that pulses | `⚠ poc-28 ctx 82%` |
-  | Context 95% used | Red icon with a big **!** that pulses | `⚠ poc-28 ctx 96%` |
+  | Context warn level used (80% by default) | Amber icon with a big **!** that pulses | `⚠ poc-28 ctx 82%` |
+  | Context almost-full level used (95% by default) | Red icon with a big **!** that pulses | `⚠ poc-28 ctx 96%` |
 
 - **Starts at login** automatically.
 
@@ -55,8 +55,8 @@ Status is shown separately, by ⚡ busy / 💤 idle / ⏳ waiting in the menu an
 |---|---|
 | A task that ran 10 s or longer finishes | `✅ poc-28 finished` · `Claude Code · Took 2m 14s · opus-5-5 · 84% context left · ~/POC` |
 | Claude stops to wait for you | `⏳ poc-28 needs attention` |
-| Context 80% used | `⚠️ poc-28 context 82% full` · `consider /compact soon` |
-| Context 95% used | `🔴 poc-28 context almost full` · `run /compact or start a new session` |
+| Context warn level used (80% by default) | `⚠️ poc-28 context 82% full` · `consider /compact soon` |
+| Context almost-full level used (95% by default) | `🔴 poc-28 context almost full` · `run /compact or start a new session` |
 | ChatGPT 5-hour or weekly plan window passes 80% | `⚠️ ChatGPT 5-hour limit 82% used` · `Plan: plus · resets Tue 16:09` |
 
 - Each popup plays a short bell chime made for this app. Session popups have a **Show session** button that shows that session, as clicking it in the sidebar does (if it has ended, just the window; a popup never restarts a session); the plan-limit popup has **Open Agent Tray**:
@@ -67,9 +67,9 @@ Status is shown separately, by ⚡ busy / 💤 idle / ⏳ waiting in the menu an
   | ⚠️ / 🔴 Context filling up | 2 falling notes (G–D): gentle heads-up |
   | ⚠️ ChatGPT plan limit | 3 low notes (C–C–G): calm nudge |
 
-- GNOME plays the chime at your normal volume, and keeps both popup and chime silent during **Do Not Disturb**. Set `SOUND = False` for silent popups.
+- GNOME plays the chime at your normal volume, and keeps both popup and chime silent during **Do Not Disturb**. Turn **Popup chime** off in Preferences for silent popups.
 - A new popup for the same session replaces the previous one.
-- Context warnings fire once per level per session, and reset after `/compact` or `/clear` drops usage below 70%.
+- Context warnings fire once per level per session, and reset after `/compact` or `/clear` drops usage 10 points below the warn level (70% by default). Both levels are set in Preferences.
 - Sent warnings are remembered in `~/.cache/agent-tray/prefs.json`, so restarting the app never repeats them.
 - Sessions with no message in the last hour don't warn (e.g. a forgotten terminal); they warn once you use them again.
 - Plan-limit popups fire once per window per reset period, also across restarts.
@@ -89,6 +89,7 @@ Status is shown separately, by ⚡ busy / 💤 idle / ⏳ waiting in the menu an
  ↺  Resume a past session                           ▸     🟠 supervisor_main …   🟢 …
  ▦  Open Agent Tray…
  ↻  Refresh
+ ⚙  Preferences
  ───────────────────────────────────────────────────────
  ⏻  Quit
 ```
@@ -142,12 +143,13 @@ Open it from the app menu, the dock, or **Open Agent Tray…** in the icon menu.
   - ChatGPT app threads have no terminal; clicking one brings up the ChatGPT app.
 - **+ New session** asks for a folder and starts `claude` (or `codex`) there in a new tab.
 - **Split view:** the three buttons at the top right show one session, two side by side, or four in a 2×2 grid. Clicking a tab puts it into the focused pane (or an empty one). In split views each pane has its own title bar with the session name and a red ⓧ right after it, so you close the pane you mean. Click a pane's name to type in it; the pane with the keyboard has an orange underline.
-- **Changes panel** (the ✎ button at the top right) on the right of the terminals: the files changed in the focused session's git repo, with + / − line counts, branch and ahead/behind. By default it's the repo Claude is working in now (else the start folder's); hover the title for its path. When a session has more than one repo (its start folder, folders added with `/add-dir`, and the folder Claude is in now), a ▾ button next to the title lists them: pick one to pin the panel to it for that session (the ▾ turns blue), or **Automatic** to follow Claude again. Click a file for its coloured diff; ← goes back. It's read-only (no staging or committing). It refreshes when you switch session, when the agent finishes a turn, every few seconds while the agent is busy, on ↻, and when you come back to the window; nothing runs while the panel or the window is closed. If git takes more than 10 s (a huge repo), it stops and waits for ↻. It starts open on screens 1600 px or wider. Like any git command, listing changes runs the repo's own clean filters (Git LFS, for example); repo-configured diff programs (textconv, external diff) and fsmonitor hooks are turned off.
-- **Your messages stand out**: the app's terminals show Claude Code's "your message" bar in blue instead of a grey that's almost black (only colours 236/237 of the 256-colour palette change).
+- **Changes panel** (the ✎ button at the top right) on the right of the terminals: the files changed in the focused session's git repo, with + / − line counts, branch and ahead/behind. By default it's the repo Claude is working in now (else the start folder's); hover the title for its path. When a session has more than one repo (its start folder, folders added with `/add-dir`, and the folder Claude is in now), a ▾ button next to the title lists them: pick one to pin the panel to it for that session (the ▾ turns blue), or **Automatic** to follow Claude again. Type in **Filter files** to narrow the list by file or folder name (it searches every changed file, not only the first 500 shown; Esc clears it, and switching to another folder or repo clears it too). Click a file for its coloured diff; ← goes back to the same filtered list. It's read-only (no staging or committing). It refreshes when you switch session, when the agent finishes a turn, every few seconds while the agent is busy, on ↻, and when you come back to the window; nothing runs while the panel or the window is closed. If git takes more than 10 s (a huge repo), it stops and waits for ↻. It starts open on screens 1600 px or wider. Like any git command, listing changes runs the repo's own clean filters (Git LFS, for example); repo-configured diff programs (textconv, external diff) and fsmonitor hooks are turned off.
+- **Your messages stand out**: the app's terminals show Claude Code's "your message" bar in blue instead of a grey that's almost black (only colours 236/237 of the 256-colour palette change; pick another colour in Preferences).
+- **Preferences** (☰ menu at the top right, or **Preferences** in the icon menu): popup chime on or off, the context levels that warn (80%) and say "almost full" (95%), the terminal font, and the colour of your messages in the terminals. Changes apply at once to every open terminal and are saved. Zoom (Ctrl++ / Ctrl+−) multiplies the Preferences font size, and Ctrl+0 goes back to it. **About Agent Tray** in the same menu shows the version.
 - **The card** at the bottom of the sidebar shows the focused session: model, context left, tokens, time, cost, and ⏹ **End session**. Hover the folder for the PID and where it runs. The ⓘ button hides it.
 - When a session's agent exits, its tab says **This session has ended** with **Resume** (restarts it in the same tab) and **Close tab**.
 
-Keys inside a terminal: **Shift+Enter** for a new line in the prompt, **Ctrl+Shift+C** / **Ctrl+Shift+V** to copy and paste, **Ctrl+Shift+W** to close the tab (same question as ⓧ). Drag, double-click or triple-click to select text (middle-click pastes it); the selection covers what's on screen, so in a session that's printing output, scroll up a little first to freeze the view. The mouse wheel scrolls the session's history. A program inside the terminal that captures the mouse no longer gets plain clicks.
+Keys inside a terminal: **Shift+Enter** for a new line in the prompt, **Ctrl+Shift+C** / **Ctrl+Shift+V** to copy and paste, **Ctrl+Shift+W** to close the tab (same question as ⓧ). Drag to select text, or double-click a word or triple-click a line. Dragging past the top or bottom edge scrolls, and the mouse wheel, the arrow keys and PgUp/PgDn extend the selection, so long output can be copied in one go. The selection stays highlighted until **Ctrl+Shift+C** (or **Ctrl+C** / **Enter**) copies it; **Esc** drops it, and typing anything else drops it and goes to the agent. Middle-click pastes text selected in other apps. The mouse wheel scrolls the session's history; while you're scrolled back, the first **Esc** returns to the bottom instead of reaching the agent. In a full-screen or mouse-capturing program, use **Shift+drag** instead (it only covers what's on screen).
 
 Window keys, from anywhere in the window:
 
@@ -159,7 +161,7 @@ Window keys, from anywhere in the window:
 | **Ctrl++** / **Ctrl+−** / **Ctrl+0**, or **Ctrl+wheel** | Bigger / smaller / normal text in all terminals (remembered) |
 | **Ctrl+Shift+F** | Session search box |
 
-These keys don't reach Claude Code or Codex; every other key, apart from the terminal keys above, does, including Ctrl+B and Esc. **Ctrl+−** zooms out; for undo in Claude Code use **Ctrl+Shift+−** (Ctrl+_).
+These keys don't reach Claude Code or Codex; every other key, apart from the terminal keys above, does, including Ctrl+B and Esc (unless you've scrolled back or selected text, see above). **Ctrl+−** zooms out; for undo in Claude Code use **Ctrl+Shift+−** (Ctrl+_).
 
 Sessions in the window start through a login shell (`bash -l`), so they get what `~/.profile` sets, not what only `~/.bashrc` sets. Put PATH, proxy or `ANTHROPIC_*` variables the agents need in `~/.profile`. Each session runs in its own systemd scope, like a terminal tab, so the system can't kill them all at once under memory pressure.
 
@@ -238,7 +240,7 @@ Opening **Agent Tray** from the app menu or the dock while it's already running 
 | Find a session | Type in the search box above the sidebar lists (**Ctrl+Shift+F**); Esc clears it |
 | Resume an ended session | Click it under **Past sessions** (opens in a tab; type in the search box to find it), or icon menu, then **Resume a past session ▸** (opens a terminal window) |
 | Open a running session | Click it in the sidebar. Sessions from another terminal get **Open copy** (a forked copy) |
-| See what a session changed | ✎ at the top right of the window opens the **Changes** panel; click a file for its diff. ▾ next to its title switches between the session's repos |
+| See what a session changed | ✎ at the top right of the window opens the **Changes** panel; type in **Filter files** to find one, click a file for its diff. ▾ next to its title switches between the session's repos |
 | Show 1, 2 or 4 sessions at once | The split buttons at the top right of the window |
 | Bring up the ChatGPT app | ↗ on a ChatGPT card, the **CHATGPT** menu header, or **Open the ChatGPT app** in a thread's submenu |
 | Open the project folder | 📁 on a card, or icon menu, then session, then **Open folder** |
@@ -267,6 +269,7 @@ agent-tray --background   # start with only the top-bar icon, no window (used at
 agent-tray --foreground   # stay attached to the terminal and print logs
 agent-tray --pin          # pin Agent Tray to the dock (--unpin removes it)
 agent-tray --dump         # print the current session data (both agents) as JSON and exit
+agent-tray --version      # print the version and exit
 agent-tray --install-hooks   # add the Claude Code status hooks to ~/.claude/settings.json
 agent-tray --remove-hooks    # remove them again (other settings are kept)
 ```
@@ -283,16 +286,12 @@ bash install.sh
 
 ## Settings
 
-Edit these constants in `agent_tray.py` (search for the name), then restart the app.
+Sound, the context warning levels, the terminal font and the message colour are in **Preferences**. For the rest, edit these constants in `agent_tray.py` (search for the name), then restart the app.
 
 | Setting | Default | What it does |
 |---|---|---|
-| `SOUND` | `True` | Play a soft chime with each popup; `False` for silent popups |
 | `NOTIFY_MIN_S` | `10` | Only show a finished-task popup for tasks that ran at least this many seconds |
 | `LABEL_FLASH_S` | `4` | Seconds the event text stays next to the icon |
-| `CTX_WARN` | `0.80` | Context used (fraction) that triggers the ⚠️ warning popup |
-| `CTX_FULL` | `0.95` | Context used (fraction) that triggers the 🔴 almost-full popup |
-| `CTX_REARM` | `0.70` | Warnings reset once context used drops below this |
 | `WARN_ACTIVE_S` | `3600` | Context warnings only for sessions with a message in the last this-many seconds |
 | `LIMIT_WARN` | `0.80` | ChatGPT plan window usage (fraction) that triggers a popup |
 | `END_GRACE_S` | `5` | Seconds to wait after **End session** before offering **Force stop** |
@@ -353,7 +352,7 @@ This stops the app and removes the hooks, the dock pin, the menu and autostart e
 - **No icon appears:** on GNOME, check the AppIndicator extension is enabled with `gnome-extensions list --enabled | grep -i appindicator`.
 - **`Namespace AyatanaAppIndicator3 not available`:** run `sudo apt install gir1.2-ayatanaappindicator3-0.1`.
 - **No popups:** check that **Do Not Disturb** is off, and that the task ran longer than `NOTIFY_MIN_S` seconds.
-- **No chime:** check that `SOUND = True`, that system sounds are on (Settings, then Sound, then Alert sound), and that Do Not Disturb is off.
+- **No chime:** check that **Popup chime** is on in Preferences, that system sounds are on (Settings, then Sound, then Alert sound), and that Do Not Disturb is off.
 - **A Claude session says "status estimated":** it isn't using the hooks yet (it was started before they were installed, or they were removed). Restart it (`/exit`, then `claude --resume`), or run `agent-tray --install-hooks`. Estimated sessions never trigger popups.
 - **A popup you didn't expect:** every popup is logged with its time in `~/.cache/agent-tray/agent-tray.log`.
 - **ChatGPT threads don't show:** check that `~/.codex/` exists and has a `state_*.sqlite` file, and run `agent-tray --dump` to see what the app reads.
