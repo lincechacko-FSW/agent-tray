@@ -114,14 +114,24 @@ class SplitSlotsTest(unittest.TestCase):
     def test_fit_with_no_tabs(self):
         self.assertEqual(at.fit_slots(['a', 'b'], 2, []), [None, None])
 
+    def test_drop_index_and_slot(self):
+        self.assertEqual([at.drop_index([10, 30, 50], x) for x in (0, 10, 11, 35, 99)], [0, 0, 1, 2, 3])
+        self.assertEqual(at.drop_slot(['a', 'b'], 0, 'c'), ['c', 'b'])                 # not on screen: replaces
+        self.assertEqual(at.drop_slot(['a', 'b', 'c', None], 0, 'c'), ['c', 'b', 'a', None])   # on screen: swaps
+        self.assertEqual(at.drop_slot(['a', None], 1, 'a'), [None, 'a'])
+        self.assertEqual(at.drop_slot(['a', 'b'], 1, 'b'), ['a', 'b'])
+
 
 class TmuxMatchTest(unittest.TestCase):
-    PANES = at.tmux_parse('at-1\t100\t0\tclaude\t\t/w\nat-2\t200\t1\tclaude\t%s\t/w\nat-3\t300\t0\tcodex\t\t/x\nbad line\n' % U)
+    PANES = at.tmux_parse('at-1\t100\t0\tclaude\t\t\t/w\nat-2\t200\t1\tclaude\t%s\t3\t/w\tx\n'
+                          'at-3\t300\t0\tcodex\t\tjunk\t/x\nbad line\n' % U)
 
     def test_parse(self):
         self.assertEqual(sorted(self.PANES), ['at-1', 'at-2', 'at-3'])
-        self.assertEqual(self.PANES['at-2'], {'pid': 200, 'dead': True, 'agent': 'claude', 'sid': U, 'cwd': '/w'})
+        self.assertEqual(self.PANES['at-2'], {'pid': 200, 'dead': True, 'agent': 'claude', 'sid': U, 'order': 3,
+                                              'cwd': '/w\tx'})            # a tab inside the path stays in it
         self.assertIsNone(self.PANES['at-1']['sid'])
+        self.assertEqual([self.PANES[n]['order'] for n in ('at-1', 'at-3')], [None, None])   # unset or not a number
 
     def test_claude_by_pane_pid_and_codex_by_held_rollout(self):
         rows = [{'agent': 'claude', 'pid': 100, 'sid': None}, {'agent': 'claude', 'pid': 200, 'sid': U},
@@ -515,6 +525,36 @@ class WindowHelpersTest(unittest.TestCase):
         self.assertEqual((press(1, S), unselected, t.maybe_mode), (S, [1], False))  # Shift+drag: VTE's own
         self.assertEqual(press(2), S)                                            # middle click: VTE pastes PRIMARY
         self.assertEqual(press(3), 0)
+
+    @unittest.skipUnless(at.Gdk.Display.get_default(), 'needs a display')
+    def test_middle_click_on_tab_or_close_asks_to_close(self):
+        G = at.Gdk
+        closes = []
+        t = at.Term.__new__(at.Term)
+        t.name, t.ws = 'at-1', types.SimpleNamespace(ask_close=closes.append, show_session=lambda n: None)
+        _label, btn, box = t._title()
+        close = box.get_children()[1]
+        css = at.Gtk.CssProvider()
+        css.load_from_data(b'button { margin: 4px; }')         # like the app's CSS margin around the × ring
+        close.get_style_context().add_provider(css, at.Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        win = at.Gtk.OffscreenWindow()
+        win.add(box)
+        win.show_all()
+        while at.Gtk.events_pending():
+            at.Gtk.main_iteration()
+
+        def release(w, button, x, y):
+            e = G.Event.new(G.EventType.BUTTON_RELEASE)
+            e.button.button, e.button.x, e.button.y, e.button.window = button, x, y, w.get_event_window()
+            return w.emit('button-release-event', e)
+        cw = close.get_event_window().get_width()
+        self.assertTrue(release(btn, 2, 5, 5))
+        self.assertTrue(release(close, 2, cw - 1, 5))
+        self.assertEqual(closes, [t, t])
+        for w, button, x in ((btn, 1, 5), (btn, 3, 5), (btn, 2, -1), (close, 2, cw), (close, 2, cw + 3)):
+            self.assertFalse(release(w, button, x, 5), (button, x))     # other buttons, or released off it
+        self.assertEqual(closes, [t, t])
+        win.destroy()
 
     def test_copy_mode_actions(self):
         G, C, S = at.Gdk, at.Gdk.ModifierType.CONTROL_MASK, at.Gdk.ModifierType.SHIFT_MASK

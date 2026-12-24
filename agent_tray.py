@@ -871,7 +871,7 @@ bind -T copy-mode TripleClick1Pane select-pane \\; send -X select-line
 _USER_SYSTEMD = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}', 'systemd', 'private')
 PANE_EXEC = ('exec systemd-run --user --scope --collect --quiet -- "$0" "$@"'
              if shutil.which('systemd-run') and os.path.exists(_USER_SYSTEMD) else 'exec "$0" "$@"')
-TMUX_FMT = '#{session_name}\t#{pane_pid}\t#{pane_dead}\t#{@agent}\t#{@sid}\t#{pane_start_path}'
+TMUX_FMT = '#{session_name}\t#{pane_pid}\t#{pane_dead}\t#{@agent}\t#{@sid}\t#{@order}\t#{pane_start_path}'
 
 
 def tmux(*args):
@@ -897,12 +897,13 @@ def tmux_target(name):
 
 
 def tmux_parse(out):
-    """list-panes output -> {session: {'pid', 'dead', 'agent', 'sid', 'cwd'}}."""
+    """list-panes output -> {session: {'pid', 'dead', 'agent', 'sid', 'order', 'cwd'}}."""
     panes = {}
     for line in (out or '').splitlines():
-        f = line.split('\t')
-        if len(f) == 6 and f[1].isdigit():
-            panes[f[0]] = {'pid': int(f[1]), 'dead': f[2] == '1', 'agent': f[3], 'sid': f[4] or None, 'cwd': f[5]}
+        f = line.split('\t', 6)         # the path is last, so a tab inside it stays in it
+        if len(f) == 7 and f[1].isdigit():
+            panes[f[0]] = {'pid': int(f[1]), 'dead': f[2] == '1', 'agent': f[3], 'sid': f[4] or None,
+                           'order': int(f[5]) if f[5].isdigit() else None, 'cwd': f[6]}
     return panes
 
 
@@ -1658,6 +1659,8 @@ button.tab { background-image: none; background-color: transparent; border: none
 button.tab.shown { color: #F2F2F2; }
 button.tab.focused { color: #FFFFFF; font-weight: 700; box-shadow: inset 0 -2px #E0784F; }
 .tabbox:hover { background-color: #161616; }
+.tabbox.drop-before { box-shadow: inset 3px 0 #E0784F; } .tabbox.drop-after { box-shadow: inset -3px 0 #E0784F; }
+.panehead.drop-here { background-color: #2A1A12; }
 .panehead { background-color: #0F0F0F; border-bottom: 1px solid #1C1C1C; }
 .changes { border-left: 1px solid #1C1C1C; }
 .changes list row { border-radius: 8px; padding: 4px 6px; }
@@ -2534,6 +2537,23 @@ def fit_slots(shown, n, names, focused=None):
     return [x or next(spare, None) for x in out]
 
 
+TAB_TARGET = Gtk.TargetEntry.new('agent-tray-session', Gtk.TargetFlags.SAME_APP, 0)   # a dragged tab: its name
+
+
+def drop_index(centres, x):
+    """Where a dragged tab lands among the other tabs (their centres, left to right): before the first one right of x."""
+    return sum(c < x for c in centres)
+
+
+def drop_slot(shown, i, name):
+    """Split slots after dropping `name` on slot i: it swaps places if it's already on screen, else replaces slot i."""
+    out = list(shown)
+    if name in out:
+        out[out.index(name)] = out[i]
+    out[i] = name
+    return out
+
+
 COPY_NAV = {Gdk.KEY_Up, Gdk.KEY_Down, Gdk.KEY_Left, Gdk.KEY_Right, Gdk.KEY_Page_Up, Gdk.KEY_Page_Down,
             Gdk.KEY_Home, Gdk.KEY_End}
 
@@ -2603,6 +2623,12 @@ class Term:
         # Split views: the same name and × above the pane itself (shown by Workspace._layout).
         self.hlabel, self.hbtn, self.head = self._title(xalign=0)
         _cls(self.head, 'panehead')
+        for b in (self.btn, self.hbtn):           # drag the name: reorder tabs, or move it to another pane
+            b.drag_source_set(Gdk.ModifierType.BUTTON1_MASK, [TAB_TARGET], Gdk.DragAction.MOVE)
+            b.connect('drag-begin', lambda *_: setattr(ws, 'dragging', name))
+            b.connect('drag-end', lambda *_: setattr(ws, 'dragging', None))
+            b.connect('drag-data-get', lambda _b, _c, data, *_: data.set(data.get_target(), 8, name.encode()))
+        ws.pane_drop_target(self.head, lambda: ws.shown.index(name) if name in ws.shown else None)
         self.box = _box(self.head, self.bar, vertical=True)
         self.box.pack_start(v, True, True, 0)
         self.refresh()
@@ -2616,10 +2642,18 @@ class Term:
         close = _cls(_icon_btn('window-close-symbolic', 'Close: end the session or keep it running',
                                lambda _b: self.ws.ask_close(self)), 'close')
         close.set_valign(Gtk.Align.CENTER)       # not stretched to the row height, so the ring stays a circle
+        for w in (btn, close):                    # middle-click (wheel press) on the name or × closes, like ×
+            w.connect('button-release-event', self._on_middle)
         box = Gtk.Box()
         box.pack_start(btn, False, True, 0)       # may shrink (name ellipsizes); × stays right after it
         box.pack_start(close, False, False, 0)
         return label, btn, box
+
+    def _on_middle(self, w, e):
+        if e.button != 2 or not (0 <= e.x < e.window.get_width() and 0 <= e.y < e.window.get_height()):
+            return False                 # released off the button: cancelled, like a normal click
+        self.ws.ask_close(self)
+        return True
 
     def _spawned(self, _v, pid, err, *_):
         if err:
@@ -2922,6 +2956,13 @@ class Workspace(Gtk.Window):
         side_sw.add(side)
 
         self.tabs = Gtk.Box(spacing=4)
+        self.dragging = None             # name of the tab being dragged (for the drop marker)
+        self._order_saved = None         # tab order last written to tmux (@order)
+        self.tabs.drag_dest_set(Gtk.DestDefaults.ALL, [TAB_TARGET], Gdk.DragAction.MOVE)
+        self.tabs.connect('drag-motion', lambda _w, _c, x, _y, _t: self._drop_marker(x) or False)
+        self.tabs.connect('drag-leave', lambda *_: self._drop_marker(None))
+        self.tabs.connect('drag-data-received',
+                          lambda _w, _c, x, _y, data, *_: self._drop_tab(data.get_data().decode('utf-8', 'replace'), x))
         tabs_sw = Gtk.ScrolledWindow(vscrollbar_policy=Gtk.PolicyType.NEVER)
         tabs_sw.add(self.tabs)
         self.card = Card(app._end_from_card, self.open_row)
@@ -3075,6 +3116,7 @@ class Workspace(Gtk.Window):
             self._layout()
         self.terms[name].vte.grab_focus()    # its focus-in makes it the focused session
         self.focus(self.terms[name])
+        self._save_order()                   # every tab the user opens comes through here (startup ones don't)
 
     def focus(self, t):
         if t.name != self.focused or self.preview:
@@ -3122,6 +3164,67 @@ class Workspace(Gtk.Window):
         self._layout()
         self._update_card()
 
+    def move_tab(self, name, k):
+        """Puts tab `name` at position k (clamped); Alt+1..9 and Ctrl+PgUp/PgDn follow list(self.terms)."""
+        names = list(self.terms)
+        if name not in names:            # closed while it was being dragged
+            return
+        names.remove(name)
+        names.insert(max(0, min(k, len(names))), name)
+        if names == list(self.terms):
+            return
+        self.terms = {n: self.terms[n] for n in names}
+        self.tabs.reorder_child(self.terms[name].tab, names.index(name))
+        self._save_order()
+
+    def _tab_drop_index(self, name, x):
+        centres = []
+        for n, t in self.terms.items():
+            if n != name:
+                tx, _ty = t.tab.translate_coordinates(self.tabs, 0, 0) or (0, 0)
+                centres.append(tx + t.tab.get_allocated_width() / 2)
+        return drop_index(centres, x)
+
+    def _drop_tab(self, name, x):
+        self._drop_marker(None)
+        self.move_tab(name, self._tab_drop_index(name, x))
+
+    def _drop_marker(self, x):
+        """Accent bar where the dragged tab would land; None (or no change) clears it."""
+        for t in self.terms.values():
+            for c in ('drop-before', 'drop-after'):
+                t.tab.get_style_context().remove_class(c)
+        name = self.dragging
+        if x is None or name not in self.terms:
+            return
+        others = [t for n, t in self.terms.items() if n != name]
+        k = self._tab_drop_index(name, x)
+        if not others or list(self.terms).index(name) == k:
+            return                       # it would stay where it is
+        t, cls = (others[k], 'drop-before') if k < len(others) else (others[-1], 'drop-after')
+        t.tab.get_style_context().add_class(cls)
+
+    def pane_drop_target(self, w, slot):
+        """A split pane's title bar or empty slot accepts a dragged tab; slot() gives its index at drop time."""
+        w.drag_dest_set(Gtk.DestDefaults.ALL, [TAB_TARGET], Gdk.DragAction.MOVE)
+        w.connect('drag-data-received',
+                  lambda _w, _c, _x, _y, data, *_: self.drop_on_slot(data.get_data().decode('utf-8', 'replace'), slot()))
+        return w
+
+    def drop_on_slot(self, name, i):
+        if name not in self.terms or i is None or not 0 <= i < len(self.shown):
+            return
+        self.shown = drop_slot(self.shown, i, name)
+        self._layout()
+        self.show_session(name)
+
+    def _save_order(self):
+        names = list(self.terms)
+        if names != self._order_saved:   # kept on the tmux session, so it outlives the app (not the server)
+            for i, n in enumerate(names):
+                tmux('set-option', '-t', tmux_target(n), '@order', str(i))
+            self._order_saved = names
+
     def _on_mode(self, btn, m):
         if btn.get_active() and m != self.mode:
             self.mode = m
@@ -3145,7 +3248,9 @@ class Workspace(Gtk.Window):
                      'Until then, sessions open in a terminal window.')
         else:
             slots = [self.terms[n].box if n else
-                     _lbl('faint', label='Click a tab to show it here', halign=Gtk.Align.CENTER) for n in self.shown]
+                     self.pane_drop_target(_lbl('faint', label='Click or drag a tab here', halign=Gtk.Align.CENTER),
+                                           lambda i=i: i)
+                     for i, n in enumerate(self.shown)]
             w = (slots[0] if self.mode == 1 else self._paned(Gtk.Orientation.HORIZONTAL, *slots) if self.mode == 2 else
                  self._paned(Gtk.Orientation.VERTICAL, self._paned(Gtk.Orientation.HORIZONTAL, *slots[:2]),
                              self._paned(Gtk.Orientation.HORIZONTAL, *slots[2:])))
@@ -3184,7 +3289,9 @@ class Workspace(Gtk.Window):
     def update(self, snap, now):
         self.snap = snap
         if HAVE_TERMS:                   # sessions left running by an earlier run, and any created since
-            for name in sorted((snap.get('tmux') or {}).keys() - self._seen, key=lambda n: (len(n), n)):
+            panes = snap.get('tmux') or {}      # tabs from an earlier run come back in their saved order (@order)
+            for name in sorted(panes.keys() - self._seen,
+                               key=lambda n: (panes[n].get('order') is None, panes[n].get('order') or 0, len(n), n)):
                 self._add_tab(name)
         by_tmux = {r['tmux']: r for r in snap['live'] if r.get('tmux')}
         for name, t in self.terms.items():
@@ -3299,6 +3406,8 @@ class Workspace(Gtk.Window):
             self.search.grab_focus()
         elif mods == CS and key == Gdk.KEY_a:
             self.next_waiting()
+        elif mods == CS and key in (Gdk.KEY_Page_Down, Gdk.KEY_Page_Up) and self.focused in self.terms:
+            self.move_tab(self.focused, list(self.terms).index(self.focused) + (1 if key == Gdk.KEY_Page_Down else -1))
         elif mods == C and key in (Gdk.KEY_Page_Down, Gdk.KEY_Page_Up):
             name = cycle(list(self.terms), self.focused, 1 if key == Gdk.KEY_Page_Down else -1)
             if name:
